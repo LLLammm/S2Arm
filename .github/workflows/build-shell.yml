@@ -52,7 +52,17 @@ jobs:
           python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
 
       - name: 出壳（make ios → gal_helpers → ship_ext shell）
-        run: bash pack/shell_build.sh "$RUNNER_TEMP/shell"
+        id: build_shell
+        run: |
+          set -o pipefail
+          bash pack/shell_build.sh "$RUNNER_TEMP/shell" 2>&1 | tee "$RUNNER_TEMP/shell-build.log"
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        if: failure() && steps.build_shell.outcome == 'failure'
+        with:
+          name: ios-shell-build-log
+          path: ${{ runner.temp }}/shell-build.log
+          if-no-files-found: error
 
       - name: 打包成未签名 ipa
         run: |
