@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- 手机当掌机的震动（#528 第 10 项，PhoneFeedback.java）：普通权限，安装即授予 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 原地使用游戏文件（游戏库「原地使用游戏文件夹…」、deploy_game.py 的原地模式）：直接读共享存储上的资源目录，
+         不再拷一份进私有目录。要「所有文件访问」（安卓 11+，minSdk 34 恒走这条）。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <!-- Optional so the shell can explain unsupported hardware. -->
+    <uses-feature android:name="android.hardware.vulkan.version"
+        android:version="0x00401000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <application android:appCategory="game" android:label="${appLabel}" android:theme="@style/AppTheme"
+        android:isGame="true" android:resizeableActivity="false"
+        android:icon="${appIcon}" android:allowBackup="false" android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true"
+        android:pageSizeCompat="disabled" android:requestLegacyExternalStorage="true">
+        <!-- #48 A4：两个 supports 都 false = 不接管 Game Mode 优化，保留 OEM 厂商干预；
+             系统省电档由应用内轮询 getGameMode() 读到后限直连 present 周期。 -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+        <!-- 允许 shell 做性能采样（simpleperf 按应用采样，Android 10+）：不开放调试 / run-as / 数据访问，玩家无感；
+             回放线程逐函数热点要在玩家包上量（调试包计时有额外开销）。 -->
+        <profileable android:shell="true" />
+        <!-- Rotation / resize reach surfaceChanged (swapchain rebuild) instead of recreating the activity.
+             screenOrientation (app/build.gradle): a per-game app runs landscape either way up, as the
+             first version's screen configuration assumes (implementation plan §7.4); the diagnostic app
+             follows the device. Phones honour it; from Android 16, large screens (sw >= 600 dp) ignore
+             fixed orientations, so the presenter still handles any orientation (DiscouragedApi). -->
+        <!-- #1474：LAUNCHER 改挂无界面跳板，游戏存活时直接把 :game task 带回前台、
+             库页不先上来（库页先上会被当可回收裁掉 :game task）；库页不再自挂 filter。 -->
+        <activity android:name=".IconEntryActivity" android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay" android:noHistory="true"
+            android:taskAffinity="" android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".LibraryActivity" android:exported="true" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape" tools:ignore="DiscouragedApi">
+            <!-- 两件套导入（TwoFileImport）：「用 S2Arm 打开」.s2arm。文件管理器多给 application/octet-stream 或不给类型，
+                 扩展名只在 file / content 路径里认得到（pathPattern 每段各写一条，.s2arm 前有几个点都匹配） -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.s2arm" />
+                <data android:pathPattern=".*\\..*\\.s2arm" />
+                <data android:pathPattern=".*\\..*\\..*\\.s2arm" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
+            android:screenOrientation="${screenOrientation}" tools:ignore="DiscouragedApi"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+        </activity>
+        <activity android:name=".GameActivity" android:exported="false" android:process=":game"
+            android:launchMode="singleTask" android:taskAffinity="${applicationId}.game"
+            android:excludeFromRecents="true" android:screenOrientation="sensorLandscape"
+            tools:ignore="DiscouragedApi"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />
+        <!-- #528 item 15: the diagnostic bundle reaches the chosen app only through the share intent's one-off grant -->
+        <provider android:name=".DiagnosticShareProvider" android:authorities="${applicationId}.diag"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>
+

@@ -1,0 +1,135 @@
+// 初启失败出口单测（runtime/include/s2a_init_fail.h，审计 #1534 P1-4 做法 B）：期望值按方案「验证判据」四格表手写，不取被测实现的输出。
+//   四格：(iOS, 人手) → 提示页；(iOS, 自动化) / (Mac, 人手) / (Mac, 自动化) → 失败退出。自动化 = S2A_AUTOPLAY 非空且不为 "0"（s2a_unattended.h）。
+//   负对照：把 s2a_init_fail_action 换回旧行为（无条件退出），第 1 例应红。
+//   诊断文本：失败摘要 / 错误码 / 构建号 / 翻译链 + host.log 最近 8 条红行（按先后），日志末尾截断时丢掉不完整的第一行。
+//   上屏文案不在 C 层（12-02 起改走 iOS 字符串表 initFail.*，六种语言；键在各语言表齐不齐由 tests/ios_l10n_test.sh 核，
+//   码 id → 键的归类由 launchers/shared/check_experience.py 核）：这里只核码 id、内部摘要、诊断文本和地址空间那类的细分。
+#include "s2a_init_fail.h"
+#include "s2a_unattended.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int fails, cases;
+#define WANT(cond) do { if (!(cond)) { printf("    不符：%s（行 %d）\n", #cond, __LINE__); ok = 0; } } while (0)
+#define CASE(name, ...) do { int ok = 1; cases++; __VA_ARGS__; if (ok) printf("  ✓ %s\n", name); else { fails++; printf("✗ %s\n", name); } } while (0)
+
+// 按环境变量算出「是不是自动化局」再判，和 host_main.c failed_session 同一条调用
+static int act_env(int is_ios, const char *autoplay) {
+    if (autoplay) setenv("S2A_AUTOPLAY", autoplay, 1); else unsetenv("S2A_AUTOPLAY");
+    return s2a_init_fail_action(is_ios, s2a_unattended());
+}
+static int count(const char *s, const char *sub) { int n = 0; for (const char *p = s; (p = strstr(p, sub)); p += strlen(sub)) n++; return n; }
+
+// host_main.c failed_session 的调用点 + 码表外：期望的码 id / 内部摘要 / 玩家话术按需求手写，不取被测实现
+static const struct { int code; const char *id, *summary; } k_want[] = {
+    {S2A_INIT_FAIL_E_SESSION_CTRL, "session_ctrl", "会话控制线程不可用"},
+    {S2A_INIT_FAIL_E_SERVICE_INIT, "service_init", "服务会话初始化失败"},
+    {S2A_INIT_FAIL_E_GAME_THREAD, "game_thread", "游戏主线程启动失败或会话已失败"},
+    {S2A_INIT_FAIL_E_SERVICE_EARLY, "service_early", "服务失败早于初启成功发布"},
+    {S2A_INIT_FAIL_E_DGUARD_LIMIT, "dguard_limit", "直连安全网：此前已连续失败满 3 次，自动化局不停在提示页，收局（重新出包后从 0 数）"},
+    {S2A_INIT_FAIL_E_GAME_FILES, "game_files_missing", "服务会话初始化失败：资源包里没有 exefs/main.npdm（游戏文件不在机上 / 没导完）"},
+    {S2A_INIT_FAIL_E_DIRECT_LIB, "direct_lib_missing", "设备跑不了直连（无 Metal 4 / Metal 3 路径）；包里没带直连库不再停在这里（11-13 起现编）"},
+    {S2A_INIT_FAIL_E_HEAP_LEARNED, "heap_learned", "普通堆超出堆区、游戏随后中止：已记下本款要的堆（wire/<程序号>/heap_need），下一局堆区按它给（D-NGH9）"},
+    {S2A_INIT_FAIL_E_IMAGE_EXEC, "image_exec_denied", "外置镜像代码段映射被系统拒（errno=EPERM）：签名已注册但不许可执行映射（本进程带 get-task-allow、不在 LiveContainer 里）"},
+    {S2A_INIT_FAIL_E_IMAGE_EXEC_CERT, "image_exec_cert", "外置镜像代码段映射被系统拒（errno=EPERM），且本进程签名没有 get-task-allow（分发 / ad hoc / 企业证书签的 App）：iOS 只给带它的进程映射 App 外的代码（#1760 单变量复现）"},
+    {S2A_INIT_FAIL_E_IMAGE_EXEC_LC, "image_exec_lc", "外置镜像代码段映射被系统拒（errno=EPERM），本进程在 LiveContainer 里（有环境变量 LC_HOME_PATH）：起局没能用 LiveContainer 的证书重签程序库（#63639b）"},
+    {S2A_INIT_FAIL_E_UNKNOWN, "unknown", "未登记的初启失败"},
+    {999, "unknown", "未登记的初启失败"},
+    {-1, "unknown", "未登记的初启失败"},
+};
+
+int main(void) {
+    CASE("四格 1：iOS 人手局（没有 S2A_AUTOPLAY）→ 提示页", {
+        WANT(s2a_init_fail_action(1, 0) == S2A_INIT_FAIL_PAGE);
+        WANT(act_env(1, NULL) == S2A_INIT_FAIL_PAGE); WANT(act_env(1, "0") == S2A_INIT_FAIL_PAGE); WANT(act_env(1, "") == S2A_INIT_FAIL_PAGE); });
+    CASE("四格 2：iOS 自动化局（dev_run 带 S2A_AUTOPLAY=1）→ 失败退出", {
+        WANT(s2a_init_fail_action(1, 1) == S2A_INIT_FAIL_EXIT); WANT(act_env(1, "1") == S2A_INIT_FAIL_EXIT); });
+    CASE("四格 3：Mac 人手局 → 失败退出", {
+        WANT(s2a_init_fail_action(0, 0) == S2A_INIT_FAIL_EXIT); WANT(act_env(0, NULL) == S2A_INIT_FAIL_EXIT); });
+    CASE("四格 4：Mac 自动化局 → 失败退出", {
+        WANT(s2a_init_fail_action(0, 1) == S2A_INIT_FAIL_EXIT); WANT(act_env(0, "1") == S2A_INIT_FAIL_EXIT); });
+
+    for (size_t i = 0; i < sizeof k_want / sizeof *k_want; i++) {
+        char name[160]; snprintf(name, sizeof name, "诊断（码 %d → %s）：带内部摘要与码 id", k_want[i].code, k_want[i].id);
+        CASE(name, {
+            char b[1024], want[1024]; s2a_init_fail_diag(b, sizeof b, k_want[i].code, "B1", "C1", NULL, 0);
+            snprintf(want, sizeof want, "S2Arm 初启失败\n失败摘要：%s\n错误码：%s\n主程序构建号：B1\n翻译链：C1\n最近的红行：无\n", k_want[i].summary, k_want[i].id);
+            WANT(!strcmp(b, want)); WANT(!strcmp(s2a_init_fail_code_id(k_want[i].code), k_want[i].id));
+            WANT(!strcmp(s2a_init_fail_summary(k_want[i].code), k_want[i].summary)); });
+    }
+    CASE("诊断：没有日志 → 摘要 / 码 id / 构建号 / 翻译链齐、红行写「无」", {
+        char b[1024]; size_t n = s2a_init_fail_diag(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B1", "C1", NULL, 0);
+        WANT(n == strlen(b));
+        WANT(!strcmp(b, "S2Arm 初启失败\n失败摘要：服务会话初始化失败\n错误码：service_init\n主程序构建号：B1\n翻译链：C1\n最近的红行：无\n")); });
+    CASE("诊断：10 条红行夹普通行 → 只留最后 8 条（3..10）、按先后、不带普通行", {
+        char log[4096] = "", b[4096];
+        for (int i = 1; i <= 10; i++) { char l[96]; snprintf(l, sizeof l, "[s2a] 普通 %d\n[s2a] 【红】 R%02d\n", i, i); strcat(log, l); }
+        s2a_init_fail_diag(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B", "C", log, strlen(log));
+        WANT(strstr(b, "最近的红行（host.log，8 条）：\n[s2a] 【红】 R03\n[s2a] 【红】 R04\n"));
+        WANT(strstr(b, "[s2a] 【红】 R09\n[s2a] 【红】 R10\n"));
+        WANT(!strstr(b, "R01")); WANT(!strstr(b, "R02")); WANT(!strstr(b, "普通")); WANT(count(b, "【红】") == 8); });
+    CASE("诊断：最后一行没有换行也算", {
+        const char *log = "a\n[s2a] 【红】 尾行"; char b[512];
+        s2a_init_fail_diag(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B", "C", log, strlen(log));
+        WANT(strstr(b, "（host.log，1 条）：\n[s2a] 【红】 尾行\n")); });
+    CASE("诊断：缓冲放不下就截断，仍以 0 结尾、返回实际长度", {
+        char b[32]; memset(b, 'Z', sizeof b);
+        size_t n = s2a_init_fail_diag(b, sizeof b, S2A_INIT_FAIL_E_DGUARD_LIMIT, "B", "C", NULL, 0);
+        WANT(n == 31); WANT(b[31] == 0); WANT(strlen(b) == 31); });
+    CASE("诊断文件：只看末尾 64 KB，截开的第一行丢掉（标记在截点之后也不算）", {
+        char path[] = "/tmp/t_init_fail.XXXXXX"; int fd = mkstemp(path); FILE *f = fdopen(fd, "w");
+        // 第一行 200 字节：前 150 字节填充、之后是红标记；截点落在第 100 字节 → 截出的残行带着红标记，必须丢掉
+        fprintf(f, "%s【红】 OLD-HEAD\n", "####################################################################################################"
+                                            "##################################################");
+        long head = ftell(f); long total = S2A_INIT_FAIL_LOG_TAIL + 100;
+        const char *last = "[s2a] 【红】 LAST\n"; long fill = total - head - (long)strlen(last);
+        for (long i = 0; i < fill - 1; i++) fputc('.', f);
+        fputc('\n', f); fputs(last, f); fclose(f);
+        char b[2048]; s2a_init_fail_diag_file(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B", "C", path); unlink(path);
+        WANT(strstr(b, "（host.log，1 条）：\n[s2a] 【红】 LAST\n")); WANT(!strstr(b, "OLD-HEAD")); });
+    CASE("诊断文件：不到 64 KB 全读、第一行保留", {
+        char path[] = "/tmp/t_init_fail.XXXXXX"; int fd = mkstemp(path); FILE *f = fdopen(fd, "w");
+        fputs("[s2a] 【红】 FIRST\nok\n", f); fclose(f);
+        char b[512]; s2a_init_fail_diag_file(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B", "C", path); unlink(path);
+        WANT(strstr(b, "（host.log，1 条）：\n[s2a] 【红】 FIRST\n")); });
+    CASE("诊断文件：读不到 → 按没有红行写", {
+        char b[512]; s2a_init_fail_diag_file(b, sizeof b, S2A_INIT_FAIL_E_SERVICE_INIT, "B", "C", "/nonexistent/host.log");
+        WANT(strstr(b, "失败摘要：服务会话初始化失败\n")); WANT(strstr(b, "最近的红行：无\n")); });
+
+    CASE("服务会话初始化失败归码（11-07 Duo）：资源包没有 exefs/main.npdm 或 game.img 没传完 → game_files_missing；有 → service_init；没给资源包根 → service_init", {
+        char d[] = "/tmp/t_init_fail_gd.XXXXXX"; WANT(mkdtemp(d) != NULL);
+        WANT(s2a_init_fail_service_code(d) == S2A_INIT_FAIL_E_GAME_FILES);            // 资源包根在、exefs 不在（Duo 日志的 DirectoryNotFound）
+        char p[256]; snprintf(p, sizeof p, "%s/exefs", d); WANT(!mkdir(p, 0755));
+        WANT(s2a_init_fail_service_code(d) == S2A_INIT_FAIL_E_GAME_FILES);            // exefs 在、main.npdm 不在
+        snprintf(p, sizeof p, "%s/exefs/main.npdm", d); FILE *f = fopen(p, "w"); WANT(f != NULL); if (f) fclose(f);
+        WANT(s2a_init_fail_service_code(d) == S2A_INIT_FAIL_E_SERVICE_INIT);          // 游戏文件在：是别的原因
+        // 审计 P1-170：game.img 头里写的整个文件长 4096、实际只有 1000（推到一半）→ game_files_missing；长度对上 → 照旧 service_init
+        char img[256]; snprintf(img, sizeof img, "%s/game.img", d);
+        unsigned char hdr[1000] = {0}; memcpy(hdr, "S2AIMG01", 8); long long want = 4096; memcpy(hdr + 128, &want, 8);
+        FILE *g = fopen(img, "wb"); WANT(g != NULL); if (g) { fwrite(hdr, 1, sizeof hdr, g); fclose(g); }
+        WANT(s2a_init_fail_service_code(d) == S2A_INIT_FAIL_E_GAME_FILES);
+        want = sizeof hdr; memcpy(hdr + 128, &want, 8); g = fopen(img, "wb"); if (g) { fwrite(hdr, 1, sizeof hdr, g); fclose(g); }
+        WANT(s2a_init_fail_service_code(d) == S2A_INIT_FAIL_E_SERVICE_INIT);
+        unlink(img);
+        WANT(s2a_init_fail_service_code("/nonexistent/资源包") == S2A_INIT_FAIL_E_GAME_FILES);
+        WANT(s2a_init_fail_service_code(NULL) == S2A_INIT_FAIL_E_SERVICE_INIT); WANT(s2a_init_fail_service_code("") == S2A_INIT_FAIL_E_SERVICE_INIT);
+        unlink(p); snprintf(p, sizeof p, "%s/exefs", d); rmdir(p); rmdir(d); });
+
+    // D-437J（12-02）：地址空间不够停局时，首启复核确定丢了「提高内存上限」权限 → 先叫玩家补权限，不叫换设备；带着权限 / 读不到 / 别的码照旧。
+    //   期望按需求手写（四种 iml_lost × 两种码），负对照：把 s2a_init_fail_refine 改成原样返回 code，本例应红（第 1 条归码不符）
+    CASE("地址空间不够 + 丢了「提高内存上限」权限 → 先补权限的提示；带着 / 读不到 / 别的码 → 照旧", {
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_DEVICE_ADDRESS, 1) == S2A_INIT_FAIL_E_DEVICE_ADDRESS_IML);
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_DEVICE_ADDRESS, 0) == S2A_INIT_FAIL_E_DEVICE_ADDRESS);
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_DEVICE_ADDRESS, -1) == S2A_INIT_FAIL_E_DEVICE_ADDRESS);
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_DEVICE_ADDRESS, -2) == S2A_INIT_FAIL_E_DEVICE_ADDRESS);
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_HEAP_LEARNED, 1) == S2A_INIT_FAIL_E_HEAP_LEARNED);
+        WANT(s2a_init_fail_refine(S2A_INIT_FAIL_E_SERVICE_INIT, 1) == S2A_INIT_FAIL_E_SERVICE_INIT);
+        WANT(!strcmp(s2a_init_fail_code_id(S2A_INIT_FAIL_E_DEVICE_ADDRESS_IML), "device_address_space_iml"));
+        WANT(!strcmp(s2a_init_fail_code_id(s2a_init_fail_refine(S2A_INIT_FAIL_E_DEVICE_ADDRESS, 0)), "device_address_space")); });
+
+    if (fails) { printf("✗ t_init_fail：%d / %d 例不通\n", fails, cases); return 1; }
+    printf("✓ t_init_fail：%d 例全过\n", cases); return 0;
+}

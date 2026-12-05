@@ -1,0 +1,79 @@
+// GC 上限自适应四档（runtime/src/gclimit.c）。期望按设计手算：总上限要低区最大一块 ≥ 10240 + 5120 MB，分堆 ≥ 2688 + 5120 MB（大两档给宿主留 5 GB，11-16 D-A9PE），按需档（384 / 256 / 64 MB）≥ 870 + 1024 MB，否则不设；
+//   外部已设任何一个 GC 上限变量就不改。实测来源：Mac 动森 不设 / 总 2 GB / 分堆三档 C# 初始化后低区最大一块 30392 / 20152 / 27708 MB；巫师3 真机 1251 MB
+#include "../src/native.h"
+int s2a_gc_limit_scaled(uint64_t largest, uint64_t *soh, uint64_t *loh, uint64_t *poh);   // gclimit.c 缩放档（只单测用，不进 native.h：那是抽取阶段键）
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t g_largest;
+void s2a_low_holes(uint64_t *total, uint64_t *largest) { *total = g_largest + (100ull << 20); *largest = g_largest; }
+static uint64_t g_later;   // 快照落点护栏放掉后的最大一块（0 = 没有护栏，同 g_largest）
+void s2a_low_holes_unguarded(uint64_t *largest) { *largest = g_later > g_largest ? g_later : g_largest; }
+
+static int bad;
+#define CHECK(c, ...) do { if (!(c)) { printf("✗ "); printf(__VA_ARGS__); printf("\n"); bad++; } } while (0)
+static const char *const vars[] = {"DOTNET_GCHeapHardLimit", "DOTNET_GCHeapHardLimitPercent", "DOTNET_GCHeapHardLimitSOH", "DOTNET_GCHeapHardLimitLOH", "DOTNET_GCHeapHardLimitPOH"};
+static void clear(void) { for (unsigned i = 0; i < 5; i++) unsetenv(vars[i]); }
+static const char *ev(const char *n) { const char *v = getenv(n); return v ? v : "-"; }
+
+int main(void) {
+    const uint64_t MBy = 1ull << 20;
+    struct { uint64_t mb; int want; const char *why; } p[] = {
+        {30392, 1, "Mac 动森不设上限时的最大一块"}, {15360, 1, "总上限边界 10240 + 5120"}, {15359, 2, "差 1 MB 落分堆"},
+        {11264, 2, "D-A9PE iPhone16,2 C# 初始化前最大一块（旧判据选总档、宿主只剩 2 GB）"},
+        {7808, 2, "分堆边界 2688 + 5120"}, {7807, 3, "差 1 MB 落按需档"}, {3712, 3, "旧分堆边界 2688 + 1024 现落按需"}, {3072, 3, "异度3 / 时之笛真机低区最大一块"},
+        {1894, 3, "按需边界 870 + 1024"}, {1893, 0, "差 1 MB 不设"}, {1251, 0, "巫师3 真机低区最大一块"}, {0, 0, "低区没有空洞"}};
+    for (unsigned i = 0; i < sizeof p / sizeof *p; i++) {
+        int got = s2a_gc_limit_pick(p[i].mb * MBy, p[i].mb * MBy);
+        CHECK(got == p[i].want, "pick(%llu MB，%s)：应 %d，实 %d", (unsigned long long)p[i].mb, p[i].why, p[i].want, got);
+    }
+    // 两个数（12-04 D-8NEJ 组）：开局保留要放得进此刻最大一块，余量按护栏放掉后的算。期望按四档门槛手算
+    struct { uint64_t now, later; int want; const char *why; } q[] = {
+        {1407, 6144, 3, "D-8NEJ iPad13,4：护栏占 6144 MB 时 1407，870 放得下、放掉后 6144 ≥ 1894 → 按需（原判不设）"},
+        {1316, 6144, 3, "D-52EP iPhone18,1：1316 / 6144 → 按需"},
+        {869, 6144, 0, "此刻最大一块放不下开局保留 870 → 不设"},
+        {870, 1893, 0, "放得下 870，但放掉后 1893 < 1894 → 不设"},
+        {870, 1894, 3, "870 / 1894 两条边界都刚好 → 按需"},
+        {2688, 7808, 2, "分堆两条边界都刚好 → 分堆"},
+        {2687, 30000, 3, "放不下分堆保留 2688 → 按需"},
+        {10240, 15360, 1, "总上限两条边界都刚好 → 总"},
+        {10239, 30000, 2, "放不下总上限保留 10240 → 分堆"},
+        {3072, 0, 3, "later 小于 now 按 now 算（异度3 3072）→ 按需"}};
+    for (unsigned i = 0; i < sizeof q / sizeof *q; i++) {
+        int got = s2a_gc_limit_pick(q[i].now * MBy, q[i].later * MBy);
+        CHECK(got == q[i].want, "pick(此刻 %llu / 放掉后 %llu MB，%s)：应 %d，实 %d", (unsigned long long)q[i].now, (unsigned long long)q[i].later, q[i].why, q[i].want, got);
+    }
+    clear(); g_largest = 1407 * MBy; g_later = 6144 * MBy; s2a_gc_limit_apply(); g_later = 0;
+    CHECK(!strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "18000000") && !strcmp(ev("DOTNET_GCHeapHardLimitLOH"), "10000000"),
+          "D-8NEJ 读数 1407 / 6144 MB 走 apply：应设按需档 SOH 18000000 / LOH 10000000，实 SOH %s / LOH %s", ev("DOTNET_GCHeapHardLimitSOH"), ev("DOTNET_GCHeapHardLimitLOH"));
+    clear(); g_largest = 30392 * MBy; s2a_gc_limit_apply();
+    CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "80000000") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "-"),
+          "总上限档：应只设 DOTNET_GCHeapHardLimit=80000000，实 总 %s / SOH %s", ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"));
+    clear(); g_largest = 9000 * MBy; s2a_gc_limit_apply();
+    CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "-") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "60000000")
+          && !strcmp(ev("DOTNET_GCHeapHardLimitLOH"), "20000000") && !strcmp(ev("DOTNET_GCHeapHardLimitPOH"), "8000000"),
+          "分堆档：应设 SOH 60000000 / LOH 20000000 / POH 8000000、不设总上限，实 总 %s / SOH %s / LOH %s / POH %s",
+          ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"), ev("DOTNET_GCHeapHardLimitLOH"), ev("DOTNET_GCHeapHardLimitPOH"));
+    clear(); g_largest = 3072 * MBy; s2a_gc_limit_apply();
+    CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "-") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "18000000")
+          && !strcmp(ev("DOTNET_GCHeapHardLimitLOH"), "10000000") && !strcmp(ev("DOTNET_GCHeapHardLimitPOH"), "4000000"),
+          "按需档（异度3 3072 MB）：应设 SOH 18000000 / LOH 10000000 / POH 4000000（384 / 256 / 64 MB）、不设总上限，实 总 %s / SOH %s / LOH %s / POH %s",
+          ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"), ev("DOTNET_GCHeapHardLimitLOH"), ev("DOTNET_GCHeapHardLimitPOH"));
+    clear(); g_largest = 1251 * MBy; s2a_gc_limit_apply();
+    int none = 1; for (unsigned i = 0; i < 5; i++) none &= !getenv(vars[i]);
+    CHECK(none, "不设档（巫师3 1251 MB）：五个 GC 上限变量都不应设");
+    clear(); setenv("DOTNET_GCHeapHardLimit", "0", 1); g_largest = 30392 * MBy; s2a_gc_limit_apply();
+    CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "0") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "-"), "外部已设 DOTNET_GCHeapHardLimit=0：应照用不改，实 总 %s / SOH %s",
+          ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"));
+    // 重选（窗口当场放宽后低区变小，v0.3.4）：自己选的总上限档 → 按 3072 MB 重选成按需档；外部指定的不动
+    { void s2a_gc_limit_reapply(void);
+      clear(); g_largest = 60416 * MBy; s2a_gc_limit_apply(); g_largest = 3072 * MBy; s2a_gc_limit_reapply();
+      CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "-") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "18000000"), "重选：60416 MB 选的总上限档，低区缩到 3072 MB 后应改按需档，实 总 %s / SOH %s",
+            ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"));
+      clear(); setenv("DOTNET_GCHeapHardLimit", "0", 1); g_largest = 60416 * MBy; s2a_gc_limit_apply(); g_largest = 3072 * MBy; s2a_gc_limit_reapply();
+      CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "0") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "-"), "重选：外部指定的不动，实 总 %s / SOH %s", ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH")); }
+    clear();
+    printf("%s t_gclimit：%d 处不符（四档门槛 12 例、两数判据 10 例、各档设变量、外部指定不改）\n", bad ? "✗" : "✓", bad);
+    return bad != 0;
+}

@@ -1,0 +1,281 @@
+using Ryujinx.Audio.Output;
+using Ryujinx.Horizon.Common;
+using Ryujinx.Horizon.Sdk.Applet;
+using Ryujinx.Horizon.Sdk.OsTypes;
+using Ryujinx.Horizon.Sdk.Sf;
+using Ryujinx.Horizon.Sdk.Sf.Hipc;
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Ryujinx.Horizon.Sdk.Audio.Detail
+{
+    // S2Arm：Switch 2 的 auddmg:u（nn::audio::devmgr，虚拟音频设备管理）。上游 Ryujinx、Eden-NX2 / NS2 都没有它，命令形状与语义只能从游戏自带
+    //   sdk 的客户端反推（时之笛 / 金刚 / Raiders / Pokopia / 火纹五款 sdk 的 CmifProxy 虚表 + 组包函数 + 调用方，见 compat/改动清单.md 本条）。
+    //   时之笛：nn::audio::GetDefaultVirtualOutputDevice → devmgr::Initialize 连不上 auddmg:u 即 Abort。
+    //   外部输出流（OpenOutputStream / Start / Stop）还走 300 / 401 / 700 / 800，流本身在 audsmx:u（AudioSystemMixer.cs），两边经 ExternalStreamRegistry 按流号对上。
+    //   外部输入流（麦克风，OpenInputStream / Start / Stop，#2151）同一组命令、功能 = 2。
+    //   只实现语义能定死的命令：虚拟输出设备就是宿主那一个声音输出（与 audout:u ListAudioOuts 同一来源），虚拟输入设备就是宿主那一个收音，
+    //   名字用 Switch 2 设备管理自己的 "TrueRawAudioIn"（见 VirtualInputDeviceName）；其余命令不进命令表、按未知命令报红；已实现的命令遇到 SDK 从不发的取值（未知功能、未知设备名、未知标志）也报红，不回成功兜底。
+    partial class AudioDeviceManagerUserSessionManager : IServiceObject
+    {
+        private readonly ExternalStreamRegistry _registry;
+
+        public AudioDeviceManagerUserSessionManager(ExternalStreamRegistry registry)
+        {
+            _registry = registry;
+        }
+
+        // IUserSessionManager 0：in u32 种类 @0、aruid @8、u64 @0x10，带 pid；回 IUserSession。
+        //   「种类」是客户端库修订号：sdk 的 devmgr::detail::InitializeImpl / CreateProxyContextImpl 都把它写成常量（0400380020056000 sdk 0x2a7118、
+        //   0x2a746c：mov w2, #2），不随调用方变。较早 sdk 的游戏发 1（0400DDB020648000，D-BQ8B / #2049 两位玩家 Mac 0.6.13：开局
+        //   GetDefaultVirtualOutputDevice → 这里报未实现 → 2010-0221 → AbortImpl）；1、2 开同一种会话，会话里各命令照旧按取值严格核对。
+        //   末字段两种修订都发 0；其余取值语义不明，报红
+        [CmifCommand(0)]
+        public Result OpenUserSession(out AudioDeviceManagerUserSession session, uint kind, AppletResourceUserId appletResourceId, ulong reserved, [ClientProcessId] ulong pid)
+        {
+            if ((kind != 1 && kind != 2) || reserved != 0)
+            {
+                throw new NotImplementedException($"auddmg:u IUserSessionManager 0：种类 {kind}、末字段 0x{reserved:X}（sdk 发修订号 1 或 2、末字段 0，别的语义不明）");
+            }
+
+            session = new AudioDeviceManagerUserSession(_registry);
+
+            return Result.Success;
+        }
+    }
+
+    partial class AudioDeviceManagerUserSession : IServiceObject, IDisposable
+    {
+        // nn::audio::devmgr::DeviceFunctionality：1 = 输出（GetDefaultVirtualOutputDevice / ListVirtualOutputDevices 发 1），
+        //   2 = 输入（输入 / 注入设备发 2；InputStreamImpl::Open / Start 发 2）。#2151 前宿主不收音、列输入设备回 0 个，
+        //   时之笛开局查到 0 个仍照开输入流（PurgeInputStream 不判空直接用）→ 崩；现列宿主那一个收音设备
+        private const uint FunctionalityOutput = 1;
+        private const uint FunctionalityInput = 2;
+
+        // 虚拟设备档案（401）+0x220 的 u32：OutputStreamImpl::Open / InputStreamImpl::Open 原样交给 sysmix CreateStream 当设备参数。
+        //   真机的取值语义不知道；它只在本机 devmgr 与本机 audsmx:u 之间往返，取值是我方定的（输出 1、输入 2）
+        public const uint VirtualOutputDeviceToken = 1;
+        public const uint VirtualInputDeviceToken = 2;
+
+        // 虚拟输入设备名（#2151，11-25）：时之笛开哼唱识别时 300 / 401 / 700 发的设备名是 "TrueRawAudioIn"（玩家 macOS 0.6.10 日志），
+        //   不是老接口 audin:u 的 "BuiltInHeadset"——原先借 audin:u 的名字，300 报「不是本机虚拟设备」、输入流没建起来，
+        //   游戏照样走 InputStreamImpl::Purge 读空对象 +0x340 崩。列输入设备（0 / 100）也回这个名字，游戏不论按列表取还是写死都对得上
+        public const string VirtualInputDeviceName = "TrueRawAudioIn";
+
+        private const int VirtualDeviceProfileSize = 0x228;
+        private const int ProfileLatencyOffset = 0x218;
+        private const int ProfileDeviceTokenOffset = 0x220;
+
+        private readonly ExternalStreamRegistry _registry;
+        private SystemEventType _stateChangeEvent;
+        private bool _stateChangeEventCreated;
+        private readonly HashSet<ulong> _stateChangeCookies = new();
+
+        public AudioDeviceManagerUserSession(ExternalStreamRegistry registry)
+        {
+            _registry = registry;
+        }
+
+        // 0 ListVirtualDeviceNames：in bool @0、u32 功能 @4；B 缓冲（每项 0x100 字节设备名）；回 u32 个数。
+        //   SDK 的公开入口（列输出 / 输入 / 注入设备、取缺省设备 = 列 1 个）都发 bool = false
+        [CmifCommand(0)]
+        public Result ListVirtualDeviceNames(out int count, [Buffer(HipcBufferFlags.Out | HipcBufferFlags.MapAlias)] Span<DeviceName> names, bool flag, uint functionality)
+        {
+            if (flag)
+            {
+                throw new NotImplementedException("auddmg:u IUserSession 0：bool 参数为 true（SDK 公开入口只发 false，true 的语义不明）");
+            }
+
+            RequireFunctionality(0, functionality);
+
+            count = 0;
+
+            foreach (string name in DeviceNames(functionality))
+            {
+                if (count >= names.Length)
+                {
+                    break;
+                }
+
+                names[count++] = new DeviceName(name);
+            }
+
+            return Result.Success;
+        }
+
+        // 100 GetDefaultVirtualDeviceName：in u32 功能 @0；B 缓冲（0x100 字节设备名）。缺省设备 = 列表第一项（SDK 的 GetDefaultVirtualOutputDevice 就是列 1 个）
+        [CmifCommand(100)]
+        public Result GetDefaultVirtualDeviceName([Buffer(HipcBufferFlags.Out | HipcBufferFlags.MapAlias)] Span<DeviceName> name, uint functionality)
+        {
+            RequireFunctionality(100, functionality);
+
+            if (name.Length == 0)
+            {
+                throw new NotImplementedException("auddmg:u IUserSession 100：设备名缓冲不足 0x100 字节");
+            }
+
+            name[0] = new DeviceName(DeviceNames(functionality)[0]);
+
+            return Result.Success;
+        }
+
+        // 200 IsVirtualDeviceAvailable：A 缓冲（设备名，长度 = 字符串长，不带结尾 0）；in u32 功能 @0；只回结果码（成功 = 可用）
+        [CmifCommand(200)]
+        public Result IsVirtualDeviceAvailable([Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name, uint functionality)
+        {
+            RequireDevice(200, name, functionality);
+
+            return Result.Success;
+        }
+
+        // 300 IsVirtualDeviceStreamFormatSupported：A 缓冲（设备名）；in StreamFormat @0（12 字节）、u32 功能 @0xc；只回结果码（成功 = 支持）。
+        //   宿主能播 / 能收的格式（ExternalOutputStream / ExternalInputStream.IsHostSupported）回成功；不支持时真机回哪个结果码不知道 → 报红（游戏的 Open 随之失败，红行带着格式）
+        [CmifCommand(300)]
+        public Result IsVirtualDeviceStreamFormatSupported([Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name, StreamFormat format, uint functionality)
+        {
+            RequireDevice(300, name, functionality);
+
+            if (!(functionality == FunctionalityInput ? ExternalInputStream.IsHostSupported(format) : ExternalOutputStream.IsHostSupported(format)))
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 300：{format} 宿主不能{(functionality == FunctionalityInput ? "收" : "播")}，不知道真机回哪个结果码");
+            }
+
+            return Result.Success;
+        }
+
+        // 401 GetVirtualDeviceProfile：B 缓冲（档案 0x228 字节，客户端先清零）+ A 缓冲（设备名）；in u32 功能 @0；只回结果码。
+        //   SDK 只读档案三处：+0x218 u64 = 设备延迟 ns（OutputStreamImpl::Open / InputStreamImpl::Open 要求缓冲帧数 ≥ 延迟 × 采样率 ÷ 1e9，否则拒绝（输入回 0x899）；
+        //   GetVirtualOutputDeviceProperties 抄到属性 +0x100）、+0x220 u32（交 sysmix CreateStream）、+0x108 u32（抄到属性 +0x108）。
+        //   填前两处；+0x108 语义不知道、时之笛不读属性，不填（保持客户端的清零）。其余字节 SDK 不读
+        [CmifCommand(401)]
+        public Result GetVirtualDeviceProfile(
+            [Buffer(HipcBufferFlags.Out | HipcBufferFlags.MapAlias)] Span<byte> profile,
+            [Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name,
+            uint functionality)
+        {
+            RequireDevice(401, name, functionality);
+
+            if (profile.Length < VirtualDeviceProfileSize)
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 401：档案缓冲 0x{profile.Length:X} 字节（SDK 给 0x228）");
+            }
+
+            BitConverter.TryWriteBytes(profile[ProfileLatencyOffset..], ExternalOutputStream.MinimumLatencyNs);
+            BitConverter.TryWriteBytes(profile[ProfileDeviceTokenOffset..], functionality == FunctionalityInput ? VirtualInputDeviceToken : VirtualOutputDeviceToken);
+
+            return Result.Success;
+        }
+
+        // 500 AcquireVirtualDeviceStateChangeEvent：A 缓冲（设备名）；in u32 功能 @0、u64 @8（客户端自己的 SystemEventType 地址，作领取凭据，Release 发同一个）；
+        //   回复制句柄（客户端按手动清除挂上）。宿主只有一个声音输出、一个收音设备，状态从不变化，事件不触发
+        [CmifCommand(500)]
+        public Result AcquireVirtualDeviceStateChangeEvent([CopyHandle] out int eventHandle, [Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name, uint functionality, ulong cookie)
+        {
+            RequireDevice(500, name, functionality);
+
+            if (!_stateChangeCookies.Add(cookie))
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 500：凭据 0x{cookie:X} 已领过事件、未释放");
+            }
+
+            if (!_stateChangeEventCreated)
+            {
+                Os.CreateSystemEvent(out _stateChangeEvent, EventClearMode.ManualClear, interProcess: true).AbortOnFailure();
+                _stateChangeEventCreated = true;
+            }
+
+            eventHandle = Os.GetReadableHandleOfSystemEvent(ref _stateChangeEvent);
+
+            return Result.Success;
+        }
+
+        // 600 ReleaseVirtualDeviceStateChangeEvent：A 缓冲（设备名）；in u32 功能 @0、u64 凭据 @8；只回结果码
+        [CmifCommand(600)]
+        public Result ReleaseVirtualDeviceStateChangeEvent([Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name, uint functionality, ulong cookie)
+        {
+            RequireDevice(600, name, functionality);
+
+            if (!_stateChangeCookies.Remove(cookie))
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 600：凭据 0x{cookie:X} 没领过事件");
+            }
+
+            return Result.Success;
+        }
+
+        // 700 AttachStream：A 缓冲（设备名）；in u32 流号 @0（sysmix CreateStream 回的）、u32 功能 @4；只回结果码。
+        //   OutputStreamImpl::Start / InputStreamImpl::Start 调它（不走 sysmix Engage）：挂上 = 宿主开始从环里取样本播 / 开始收音往环里写。
+        //   功能与流的方向对不上（输出流挂输入设备）报红
+        [CmifCommand(700)]
+        public Result AttachStream([Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> name, uint streamId, uint functionality)
+        {
+            RequireDevice(700, name, functionality);
+
+            IExternalStream stream = _registry.Get(streamId);
+
+            if (stream == null || !stream.IsOpen || stream.IsAttached || stream.IsInput != (functionality == FunctionalityInput))
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 700：流号 {streamId}{(stream == null ? " 没有" : !stream.IsOpen ? " 没打开" : stream.IsAttached ? " 已挂上" : $" 是{(stream.IsInput ? "输入" : "输出")}流、功能却是 {functionality}")}（不知道真机回哪个结果码）");
+            }
+
+            stream.Attach();
+
+            return Result.Success;
+        }
+
+        // 800 DetachStream：in u32 流号 @0；只回结果码。OutputStreamImpl / InputStreamImpl 的 Stop / Close 调它（失败客户端 Abort）
+        [CmifCommand(800)]
+        public Result DetachStream(uint streamId)
+        {
+            IExternalStream stream = _registry.Get(streamId);
+
+            if (stream == null || !stream.IsAttached)
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession 800：流号 {streamId}{(stream == null ? " 没有" : " 没挂上")}（不知道真机回哪个结果码）");
+            }
+
+            stream.Detach();
+
+            return Result.Success;
+        }
+
+        private static void RequireFunctionality(int command, uint functionality)
+        {
+            if (functionality != FunctionalityOutput && functionality != FunctionalityInput)
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession {command}：功能 {functionality}（只实现了输出 = 1、输入 = 2）");
+            }
+        }
+
+        // 本机虚拟设备：输出 = 宿主声音输出（audout:u 同源），输入 = 宿主收音（VirtualInputDeviceName）
+        private static readonly string[] InputDeviceNames = [VirtualInputDeviceName];
+
+        private static string[] DeviceNames(uint functionality)
+        {
+            return functionality == FunctionalityInput ? InputDeviceNames : AudioOutputManager.ListAudioOuts();
+        }
+
+        private static void RequireDevice(int command, ReadOnlySpan<byte> name, uint functionality)
+        {
+            RequireFunctionality(command, functionality);
+
+            int length = name.IndexOf((byte)0);
+            string text = Encoding.ASCII.GetString(length < 0 ? name : name[..length]);
+
+            if (Array.IndexOf(DeviceNames(functionality), text) < 0)
+            {
+                throw new NotImplementedException($"auddmg:u IUserSession {command}：设备名「{text}」不是本机虚拟设备（不知道真机对未知设备回哪个结果码）");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_stateChangeEventCreated)
+            {
+                Os.DestroySystemEvent(ref _stateChangeEvent);
+                _stateChangeEventCreated = false;
+            }
+        }
+    }
+}
