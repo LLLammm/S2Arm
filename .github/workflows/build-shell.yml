@@ -41,12 +41,6 @@ jobs:
           # gal_helpers 的 .metallib 要 Metal 编译器；组件没装也能先编 C，失败了看下面哪一步红
           xcodebuild -downloadComponent MetalToolchain || true
 
-      - name: 对齐 SDK 主版本（托管镜像只有 Xcode 26.x / iPhoneOS 26.5，仓库钉的是 27）
-        run: |
-          sed -i '' 's/^IPHONEOS_SDK_MAJOR=.*/IPHONEOS_SDK_MAJOR=26/' tools/toolchain.env
-          sed -i '' 's/^TVOS_SDK_MAJOR=.*/TVOS_SDK_MAJOR=26/' tools/toolchain.env
-          grep -n 'SDK_MAJOR' tools/toolchain.env
-          git -c user.name=ci -c user.email=ci@local commit -am 'ci: align SDK major with hosted runner' || true
       - name: Python 依赖（改写器 + 字体）
         run: |
           python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
@@ -83,4 +77,53 @@ jobs:
         with:
           name: S2Arm-unsigned-ipa
           path: ${{ runner.temp }}/S2Arm-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Build Windows bundle inputs
+        run: |
+          bash services/systemdata/make_tzdata.sh --prepare-sources
+          bash services/systemdata/make_tzdata.sh --bundle-to "$RUNNER_TEMP/tzdata"
+          python3 pack/fonts/make_open_fonts.py "$RUNNER_TEMP/fonts"
+          tar -czf "$RUNNER_TEMP/windows-inputs.tar.gz" -C "$RUNNER_TEMP" shell tzdata fonts
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: windows-bundle-inputs
+          path: ${{ runner.temp }}/windows-inputs.tar.gz
+          if-no-files-found: error
+
+  windows-direct-install:
+    needs: shell
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: compat/tree/global.json
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: windows-bundle-inputs
+          path: ci-inputs
+      - name: Assemble complete Windows package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          tar -xzf ci-inputs/windows-inputs.tar.gz -C ci-inputs
+          python -X utf8 runtime/rewriter/prepare_deps.py build/rewriter-deps
+          $env:S2A_REWRITER_DEPS = (Resolve-Path build/rewriter-deps).Path
+          python -X utf8 launchers/windows/bundle_win.py publish/direct-install --shell ci-inputs/shell --tzdata ci-inputs/tzdata --fonts ci-inputs/fonts --version "0.0.0-ci.$env:GITHUB_RUN_NUMBER"
+          dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -o publish/direct-install
+          foreach ($path in 'S2Arm.exe','Engine/engine.json','Shell/manifest.json','Runtime/python/python.exe','ThirdParty/Impactor') {
+            if (-not (Test-Path -LiteralPath "publish/direct-install/$path")) { throw "Missing $path" }
+          }
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: S2Arm-win-x64-direct-install
+          path: publish/direct-install/
           if-no-files-found: error

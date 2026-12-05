@@ -156,7 +156,7 @@ def place_shell(target, shell, tv_shell=None):
     say(f"🟢 壳已放进 {target}")
 
 
-def bundle(target, shell, tzdata, fonts, tv_shell=None):
+def bundle(target, shell, tzdata, fonts, tv_shell=None, version=None):
     target = Path(target).resolve()
     if target.exists():
         raise SystemExit(f"【红】{target} 已存在：换个空目标，不混旧件")
@@ -193,7 +193,7 @@ def bundle(target, shell, tzdata, fonts, tv_shell=None):
     why = patch_pack.stage_snapshot(str(target / "CommunityPatches"))
     say("[组装] 社区补丁快照：" + ("已放进 CommunityPatches" if not why else f"🟡 {why}，本版启动器不带本地补丁库"))
     # 覆盖更新读这个版本号：最近的发版 tag（同 Mac build_app 的 CFBundleShortVersionString）
-    tag = subprocess.check_output(["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0"], text=True).strip()
+    tag = version or subprocess.check_output(["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0"], text=True).strip()
     match = re.fullmatch(r"v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)", tag)   # 测试版 v0.6.0-test.1 原样写（更新器按语义版本比：测试版 < 同号正式版，11-19）
     if not match:
         raise SystemExit(f"【红】最近的 tag {tag} 不是 vX.Y.Z（或测试版 vX.Y.Z-test.N），发版前要先打 tag")
@@ -211,6 +211,7 @@ def bundle(target, shell, tzdata, fonts, tv_shell=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("target"); ap.add_argument("--shell"); ap.add_argument("--tzdata"); ap.add_argument("--fonts")
+    ap.add_argument("--version", help="Explicit build version for an untagged CI build")
     ap.add_argument("--place-shell", action="store_true", help="只往已组装的目录里放壳（要 --shell，可带 --tv-shell）")
     ap.add_argument("--tv-shell", help="Apple TV 预编壳目录（可选；不给 = 这版 Windows 出不了 Apple TV 包）")
     a = ap.parse_args(argv)
@@ -220,7 +221,7 @@ def main(argv=None):
         return place_shell(a.target, a.shell, a.tv_shell)
     if not a.tzdata or not a.fonts:
         ap.error("组装要 --tzdata 与 --fonts（--shell 可后放）")
-    bundle(a.target, a.shell, a.tzdata, a.fonts, a.tv_shell)
+    bundle(a.target, a.shell, a.tzdata, a.fonts, a.tv_shell, version=a.version)
 
 
 if __name__ == "__main__":
