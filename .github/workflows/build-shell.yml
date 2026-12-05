@@ -32,7 +32,7 @@ jobs:
       - name: 工具链（bash 5 / GNU make / Xcode / Metal 组件）
         run: |
           set -x
-          brew install bash make
+          brew install bash make meson ninja
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           # 后写的排在前面：python3 仍是 setup-python 那份，否则 brew 的 python 会触发 PEP 668 externally-managed
           echo "$pythonLocation/bin" >> "$GITHUB_PATH"
@@ -64,6 +64,9 @@ jobs:
           path: |
             ${{ runner.temp }}/shell-build.log
             ~/.s2arm/run/s2arm/cache/nxaot/ios-arm64-*.tmp/publish.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/configure.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/make.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/obj/meson-logs/meson-log.txt
           if-no-files-found: error
 
       - name: 打包成未签名 ipa
