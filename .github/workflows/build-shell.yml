@@ -32,7 +32,7 @@ jobs:
       - name: 工具链（bash 5 / GNU make / Xcode / Metal 组件）
         run: |
           set -x
-          brew install bash gnu-make
+          brew install bash make
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
