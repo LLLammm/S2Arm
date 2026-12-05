@@ -34,6 +34,8 @@ jobs:
           set -x
           brew install bash make
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          # 后写的排在前面：python3 仍是 setup-python 那份，否则 brew 的 python 会触发 PEP 668 externally-managed
+          echo "$pythonLocation/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           # gal_helpers 的 .metallib 要 Metal 编译器；组件没装也能先编 C，失败了看下面哪一步红
@@ -41,7 +43,6 @@ jobs:
 
       - name: Python 依赖（改写器 + 字体）
         run: |
-          python3 -m pip install --upgrade pip
           python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
 
       - name: 出壳（make ios → gal_helpers → ship_ext shell）
