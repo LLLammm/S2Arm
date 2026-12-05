@@ -59,6 +59,7 @@ int main(void) { @autoreleasepool {
     int fd=mkstemp(map); REQUIRE(fd>=0); close(fd); fd=mkstemp(user); REQUIRE(fd>=0); close(fd);
     setenv("DM_NVN_SHMAP",map,1); setenv("DM_PSO_USER",user,1); setenv("DM_PSO_ARCHIVE","0",1);
     unsetenv("NXGAL_BE"); setenv("DM_NVN_ENC_THREAD","0",1); setenv("DM_NVN_CUT","4",1); unsetenv("DM_NVN_CUT_BUSY");
+    unsetenv("DM_NVN_CUT_INPASS");
     unsetenv("DM_NVN_TBDR"); unsetenv("DM_NVN_LAZY_CLEAR"); mtl_init(); REQUIRE(!rec_on()); REQUIRE(cut_draws()==4);
     printf("BACKEND Metal%d，TBDR 组 %s\n",g_m3?3:4,tbdr_on()?"开":"关（缺省）");
     const op_hdr empty={OP_END,sizeof(op_hdr)}; nvn_be_exec((const uint8_t *)&empty);

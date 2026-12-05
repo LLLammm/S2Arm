@@ -22247,7 +22247,7 @@ static void sub_cut(void) {
 static uint64_t g_pass_cuts;   // 遍内切段次数（hle_nvn.c 的 split submits 行）
 static void sub_cut_pass(void) {   // 一笔绘制之前（nvn_be_exec 的 OP_DRAW / OP_DRAW_IDX）
     static int inpass = -1;
-    if (inpass < 0) { const char *e = getenv("DM_NVN_CUT_INPASS"); inpass = e && atoi(e) > 0; }
+    if (inpass < 0) { const char *e = getenv("DM_NVN_CUT_INPASS"); inpass = !e || strcmp(e, "0") != 0; }
     if (!inpass) return;
     int n = cut_draws();
     if (!g_enc || !g_cb || n <= 0 || g_stat_draw - g_cut_draw0 < (uint64_t)n) return;
