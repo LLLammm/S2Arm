@@ -110,6 +110,32 @@ jobs:
         with:
           name: windows-bundle-inputs
           path: ci-inputs
+      - name: Validate Visual Studio C++ toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          if (-not $vs) { throw 'Visual Studio with LLVM Clang is required' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH','VCToolsInstallDir','WindowsSdkDir') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if (-not $value) { throw "Visual Studio environment did not set $name" }
+            "$name=$value" >> $env:GITHUB_ENV
+          }
+          $llvm = "$vs\VC\Tools\Llvm\x64\bin"
+          "S2A_CC=$llvm\clang.exe" >> $env:GITHUB_ENV
+          "S2A_CXX=$llvm\clang++.exe" >> $env:GITHUB_ENV
+          $llvm >> $env:GITHUB_PATH
+          (Split-Path (Get-Command link.exe).Source) >> $env:GITHUB_PATH
+          & "$llvm\clang++.exe" --version
+      - name: Compile dsx preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force build/windows/prepare-logs | Out-Null
+          python -X utf8 graphics/dsx/dsx_win.py build/windows/dsx-preflight/dsx.dll 2>&1 | Tee-Object build/windows/prepare-logs/dsx-preflight.log
       - name: Assemble complete Windows package
         run: |
           $ErrorActionPreference = 'Stop'
@@ -122,6 +148,11 @@ jobs:
           foreach ($path in 'S2Arm.exe','Engine/engine.json','Shell/manifest.json','Runtime/python/python.exe','ThirdParty/Impactor') {
             if (-not (Test-Path -LiteralPath "publish/direct-install/$path")) { throw "Missing $path" }
           }
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        if: failure()
+        with:
+          name: windows-direct-install-build-logs
+          path: build/windows/prepare-logs/
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
         with:
           name: S2Arm-win-x64-direct-install
