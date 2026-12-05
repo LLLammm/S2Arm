@@ -10676,7 +10676,7 @@ static void alias_dead_views(void) {
 //   frame without a binding resolving them), not display / video-decode — idle at least TEX_IDLE_SUBS submissions, least recently used first, until the headroom is back to twice the
 //   threshold. They go as alias_take_over lets go of overwritten live textures: out of the serial table, the serial's ID views and view-cache set at the end of the submission
 //   (alias_dead_views), g_ser_gen moved so the next use makes the texture anew from guest memory. Unknown headroom (the Mac) never reclaims. Submit thread, before alias_dead_views
-enum { TEX_IDLE_SUBS = 300, TEX_RECLAIM_EVERY = 30 };
+enum { TEX_IDLE_SUBS = 300, TEX_RECLAIM_EVERY = 30, TEX_RECLAIM_CAP = 256u << 20 };
 static uint64_t g_tex_idle_subs = TEX_IDLE_SUBS;   // tests lower it
 static uint64_t g_reclaim_n, g_reclaim_b, g_reclaim_runs, g_reclaim_next;
 static int tex_pinned(void *o);
