@@ -61,7 +61,9 @@ jobs:
         if: failure() && steps.build_shell.outcome == 'failure'
         with:
           name: ios-shell-build-log
-          path: ${{ runner.temp }}/shell-build.log
+          path: |
+            ${{ runner.temp }}/shell-build.log
+            ~/.s2arm/run/s2arm/cache/nxaot/ios-arm64-*.tmp/publish.log
           if-no-files-found: error
 
       - name: 打包成未签名 ipa
