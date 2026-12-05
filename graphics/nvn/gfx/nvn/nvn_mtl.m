@@ -10305,14 +10305,15 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view
                  uint64_t used; } treg_t;   // used: g_fence + 1 when a binding last resolved this ID (tex_fast / tex_fast_rid / tex_by_id_ptr); tex_idle_reclaim lets go of the textures idle longest   // the other IDs registered with the same texture serial (g_treg_ser), as ID + 1, 0 = none
 static treg_t *g_treg; static int g_ntreg;
 static uint64_t *g_treg_ok_bits; static uint32_t g_treg_ok_words;   // 1 bit per active non-gone texture ID (pool_tab_new skips empty slots)
+static int g_treg_ok_incomplete;
 static inline void treg_ok_set(int id_, int on) {
-    if (id_ < 0) return;
+    if (id_ < 0 || g_treg_ok_incomplete) return;
     uint32_t w = (uint32_t)id_ >> 6;
     if (w >= g_treg_ok_words) {
         if (!on) return;
         uint32_t nw = w + 64;
         uint64_t *nb = realloc(g_treg_ok_bits, (size_t)nw * sizeof *nb);
-        if (!nb) return;
+        if (!nb) { g_treg_ok_incomplete = 1; return; }
         memset(nb + g_treg_ok_words, 0, (size_t)(nw - g_treg_ok_words) * sizeof *nb);
         g_treg_ok_bits = nb; g_treg_ok_words = nw;
     }
@@ -10675,39 +10676,15 @@ static void alias_dead_views(void) {
 //   frame without a binding resolving them), not display / video-decode — idle at least TEX_IDLE_SUBS submissions, least recently used first, until the headroom is back to twice the
 //   threshold. They go as alias_take_over lets go of overwritten live textures: out of the serial table, the serial's ID views and view-cache set at the end of the submission
 //   (alias_dead_views), g_ser_gen moved so the next use makes the texture anew from guest memory. Unknown headroom (the Mac) never reclaims. Submit thread, before alias_dead_views
-enum { TEX_IDLE_SUBS = 300, TEX_RECLAIM_BASE_FRAMES = 60, TEX_RECLAIM_MAX_FRAMES = 600, TEX_RECLAIM_CAP = 256u << 20 };
+enum { TEX_IDLE_SUBS = 300, TEX_RECLAIM_EVERY = 30 };
 static uint64_t g_tex_idle_subs = TEX_IDLE_SUBS;   // tests lower it
-static uint64_t g_reclaim_n, g_reclaim_b, g_reclaim_runs, g_reclaim_next;   // g_reclaim_next: next frame to check (reset to 0 in nvn_snap.inc)
-static uint64_t g_reclaim_backoff = TEX_RECLAIM_BASE_FRAMES, g_reclaim_prev_av, g_reclaim_prev_freed;
+static uint64_t g_reclaim_n, g_reclaim_b, g_reclaim_runs, g_reclaim_next;
 static int tex_pinned(void *o);
-uint64_t s2a_gpu_alloc_bytes(void);
 static uint64_t tex_reclaim_low(void) { static int64_t v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RECLAIM_MB"); int64_t m = e && *e ? (int64_t)atoll(e) : 1536; v = (m < 0 ? 0 : m) << 20; } return (uint64_t)v; }
-static uint64_t tex_reclaim_gpu_min(void) { static int64_t v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RECLAIM_GPU_MB"); int64_t m = e && *e ? (int64_t)atoll(e) : 1024; v = (m < 0 ? 0 : m) << 20; } return (uint64_t)v; }
 static void tex_idle_reclaim(void) {
-    uint64_t frame = atomic_load(&g_cur_frame);
-    if (frame < g_reclaim_next) return;
-    uint64_t av = 0, lo = tex_reclaim_low();
-    if (!lo || !mem_avail(&av) || av >= lo) {
-        g_reclaim_backoff = TEX_RECLAIM_BASE_FRAMES;
-        g_reclaim_prev_freed = 0;
-        g_reclaim_next = frame + TEX_RECLAIM_BASE_FRAMES;
-        return;
-    }
-    if (s2a_gpu_alloc_bytes() < tex_reclaim_gpu_min()) {
-        g_reclaim_next = frame + g_reclaim_backoff;
-        return;
-    }
-    if (g_reclaim_prev_freed) {
-        uint64_t gain = av > g_reclaim_prev_av ? av - g_reclaim_prev_av : 0;
-        if (gain * 4 < g_reclaim_prev_freed) {
-            g_reclaim_backoff = MIN(g_reclaim_backoff * 2, (uint64_t)TEX_RECLAIM_MAX_FRAMES);
-            g_reclaim_prev_freed = 0;
-            g_reclaim_next = frame + g_reclaim_backoff;
-            return;
-        }
-        g_reclaim_backoff = TEX_RECLAIM_BASE_FRAMES;
-    }
-    g_reclaim_next = frame + g_reclaim_backoff;
+    if (g_fence < g_reclaim_next) return;
+    g_reclaim_next = g_fence + TEX_RECLAIM_EVERY;
+    uint64_t av = 0, lo = tex_reclaim_low(); if (!lo || !mem_avail(&av) || av >= lo) return;
     typedef struct { uint64_t ser, used, bytes; const uint8_t *mem; uint64_t size; void *o; } cand_t;
     uint32_t n = 0, cap = 0; cand_t *c = NULL;
     rmu_lock(); pthread_mutex_lock(&g_smu);
@@ -10749,7 +10726,7 @@ static void tex_idle_reclaim(void) {
         if (g_alias_dead_n < g_alias_dead_cap) g_alias_dead_ser[g_alias_dead_n++] = x.ser;
         }
     }
-    if (cnt) { g_ser_gen++; g_reclaim_n += cnt; g_reclaim_b += freed; g_reclaim_runs++; g_reclaim_prev_av = av; g_reclaim_prev_freed = freed; }
+    if (cnt) { g_ser_gen++; g_reclaim_n += cnt; g_reclaim_b += freed; g_reclaim_runs++; }
     pthread_mutex_unlock(&g_smu);
     free(c);
     if (cnt) MLOG("idle live textures let go for memory headroom: %llu, %llu MB (headroom %llu MB under %llu MB; %llu candidates); %llu, %llu MB in %llu runs so far",
@@ -15327,19 +15304,21 @@ static int pool_tab_new(int samp, int dtt, int dpf, int rw, int base) {   // the
             void *o = pool_samp_obj(id_, &rid);
             if (o) { pool_ent_put(ti, (uint32_t)i, o, rid); real++; }
         }
-    } else if (g_treg_ok_bits && g_treg_ok_words) {
+    } else if (g_treg_ok_incomplete || g_treg_ok_words) {
         int lo = base > 1 ? base : 1, hi = base + n < g_ntreg ? base + n : g_ntreg;
         if (lo < hi) {
             uint32_t w0 = (uint32_t)lo >> 6, hi_w = (uint32_t)(hi - 1) >> 6;
-            uint32_t w1 = hi_w < g_treg_ok_words ? hi_w : g_treg_ok_words - 1;
+            uint32_t w1 = g_treg_ok_incomplete || hi_w < g_treg_ok_words ? hi_w : g_treg_ok_words - 1;
             for (uint32_t w = w0; w <= w1; w++) {
-                uint64_t bits = g_treg_ok_bits[w];
+                // A failed grow invalidates the index until the registry is reset.
+                uint64_t bits = g_treg_ok_incomplete ? UINT64_MAX : g_treg_ok_bits[w];
                 if (!bits) continue;
                 if (w == w0 && (lo & 63)) bits &= ~0ull << (lo & 63);
                 if (w == hi_w && (hi & 63)) bits &= (1ull << (hi & 63)) - 1;
                 for (; bits; bits &= bits - 1) {
                     int id_ = (int)(w << 6) + __builtin_ctzll(bits);
                     int i = id_ - base;
+                    if (g_treg_ok_incomplete && (!g_treg[id_].ok || g_treg[id_].gone)) continue;
                     if (g_treg[id_].tt1 && g_treg[id_].tt1 - 1 != dtt) continue;   // an ID of another texture type, seen before: nothing to look up or charge
                     uint64_t rid = 0; int lft = 0;
                     uint64_t ilim = ph_prewarm_limit(id_, rw);
