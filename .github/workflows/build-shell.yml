@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# 在 GitHub 托管 macOS runner 上出「与游戏无关的 iOS 壳」（S2Arm.app → 未签名 .ipa）。
+# 用法：把本文件放到仓库的 .github/workflows/build-shell.yml，然后在 Actions 页手动 Run workflow。
+#   产物：S2Arm-unsigned.ipa（ad-hoc 签名，没给你的设备签过）→ 下载后用 Sideloadly / Impactor
+#   以你自己的 Apple ID 重签再装（和启动器「导出自签包」同一条路）。
+# 这条不碰游戏文件、不碰 prod.keys，整条流程只用仓库里的源码。
+name: build-shell
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: read
+concurrency:
+  group: build-shell-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  shell:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          global-json-file: compat/tree/global.json
+
+      - name: 工具链（bash 5 / GNU make / Xcode / Metal 组件）
+        run: |
+          set -x
+          brew install bash gnu-make
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          # gal_helpers 的 .metallib 要 Metal 编译器；组件没装也能先编 C，失败了看下面哪一步红
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Python 依赖（改写器 + 字体）
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
+
+      - name: 出壳（make ios → gal_helpers → ship_ext shell）
+        run: bash pack/shell_build.sh "$RUNNER_TEMP/shell"
+
+      - name: 打包成未签名 ipa
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/shell/root" "$RUNNER_TEMP/Payload/S2Arm.app"
+          cd "$RUNNER_TEMP"
+          zip -qry S2Arm-unsigned.ipa Payload
+          ls -lh S2Arm-unsigned.ipa
+          echo "### 壳清单" >> "$GITHUB_STEP_SUMMARY"
+          head -c 400 "$RUNNER_TEMP/shell/manifest.json" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: S2Arm-unsigned-ipa
+          path: ${{ runner.temp }}/S2Arm-unsigned.ipa
+          if-no-files-found: error
