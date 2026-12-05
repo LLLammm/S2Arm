@@ -912,7 +912,7 @@ static void flip_update(void) {
 #ifdef __IPHONE_OS_VERSION_MIN_REQUIRED
     if (!av) av = os_proc_available_memory();
 #endif
-    uint64_t lo = env_mb("S2A_GUEST_CARVE_FLIP_MB", 1536), hi = lo + env_mb("S2A_GUEST_CARVE_FLIP_GAP_MB", 512);
+    uint64_t lo = env_mb("S2A_GUEST_CARVE_FLIP_MB", 2560), hi = lo + env_mb("S2A_GUEST_CARVE_FLIP_GAP_MB", 512);
     int was = atomic_load(&g_flip_on), now = s2a_guest_flip_latch(was, av, lo, hi);
     if (now != was) { atomic_store(&g_flip_on, now); LOG("客体内存文件后备：余量 %llu MB %s %llu MB，挖区里之后新放开的块%s（本局已改走文件 %llu 块）", (unsigned long long)(av >> 20), now ? "跌破" : "回到", (unsigned long long)((now ? lo : hi) >> 20), now ? "改走文件" : "恢复按匿名", (unsigned long long)g_flip_n); }
 }
@@ -1155,7 +1155,8 @@ static void pf_chunk(uint64_t cl, uint64_t ch, const unsigned char *vec, size_t 
     }
 }
 static int g_heat_sync = -1;   // S2A_GUEST_HEAT_SYNC，首扫读一次
-static uint8_t *g_heat_hist; static uint64_t g_heat_n;   // 每块一字节：低 3 位 = 最近 3 次心跳是不是热块（文件块用）；块表重建（块数变）时重分配
+static unsigned g_heat_streak;   // S2A_GUEST_HEAT_STREAK（缺省 2 次心跳，范围 1..8）
+static uint8_t *g_heat_hist; static uint64_t g_heat_n;   // 每块一字节：低 g_heat_streak 位 = 最近若干次心跳是不是热块（文件块用）；块表重建（块数变）时重分配
 // 扫一遍：r[0] 文件块数、r[1] 文件脏字节、r[2] 热块、r[3] 常热块、r[4] 匿名块数、r[5] 已换出字节、r[6] 冷块、r[7] 可换位上限字节、
 //   r[8] 常热块里被 GPU 别名的、r[9] 冷块里被 GPU 别名的；top / topi 最脏三块的脏字节与块号。没开文件后备回 0
 int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]) {
@@ -1166,6 +1167,8 @@ int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]) {
     { uint64_t want = g_gchunk_n * (GCHUNK / (uint64_t)getpagesize()); if (g_pf_n != want) { free(g_pf_st); g_pf_st = calloc(want ? want : 1, 1); g_pf_n = g_pf_st ? want : 0; } }
     uint64_t hl = 0, hn = 0, al = 0, an = 0, ph = 0; s2a_mem_guest_split(&hl, &hn, &al, &an, &ph);
     if (g_heat_sync < 0) { const char *e = getenv("S2A_GUEST_HEAT_SYNC"); g_heat_sync = e && *e && strcmp(e, "0"); }
+    if (!g_heat_streak) { const char *e = getenv("S2A_GUEST_HEAT_STREAK"); int v = e && *e ? atoi(e) : 2; g_heat_streak = (unsigned)(v < 1 ? 1 : v > 8 ? 8 : v); }
+    uint8_t hmask = (uint8_t)((1u << g_heat_streak) - 1u);
     size_t pg = (size_t)getpagesize(); static unsigned char vec[GCHUNK / 4096];   // 心跳在后台串行队列里调，不并发
     uint64_t nf = 0, fdirty = 0, fhot = 0, fsteady = 0, na = 0, aout = 0, acold = 0, fs_alias = 0, ac_alias = 0, pf_pages = 0;
     for (uint64_t i = 0; i < g_gchunk_n; i++) {
@@ -1180,8 +1183,8 @@ int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]) {
         if (st == GC_FILE) {
             if (g_pf_st) { pf_chunk(cl, ch, vec, pg, hl, hl + hn, al, al + an); pf_pages += np; }
             nf++; fdirty += d; int hot = d * 8 >= np; fhot += hot;
-            g_heat_hist[i] = (uint8_t)(((g_heat_hist[i] << 1) | hot) & 7);
-            if (g_heat_hist[i] == 7) { fsteady++; fs_alias += nvn_be_pool_host_overlap(cl, ch) > 0; }
+            g_heat_hist[i] = (uint8_t)(((g_heat_hist[i] << 1) | hot) & hmask);
+            if (g_heat_hist[i] == hmask) { fsteady++; fs_alias += nvn_be_pool_host_overlap(cl, ch) > 0; }
             for (int t = 0; t < 3; t++) if (d > top[t]) { for (int u = 2; u > t; u--) { top[u] = top[u - 1]; topi[u] = topi[u - 1]; } top[t] = d; topi[t] = i; break; }
         } else { na++; aout += o; if (o * 2 >= np) { acold++; ac_alias += nvn_be_pool_host_overlap(cl, ch) > 0; } }
     }
@@ -1210,9 +1213,9 @@ void s2a_guest_heat_log(void) {
     uint64_t r[10], top[3], topi[3]; if (!s2a_guest_heat_scan(r, top, topi)) return;
     static uint64_t last[10]; static int logged;
     if (!s2a_heat_log_due(last, r, &logged)) return;
-    LOG("[客体冷热] 文件块 %llu 块：此刻脏页 %llu MB、热块（脏 ≥ 1/8）%llu 块、连续 3 次心跳都热 %llu 块（其中被 GPU 缓冲指着 %llu 块），最脏三块 #%llu %llu MB / #%llu %llu MB / #%llu %llu MB；"
+    LOG("[客体冷热] 文件块 %llu 块：此刻脏页 %llu MB、热块（脏 ≥ 1/8）%llu 块、连续 %u 次心跳都热 %llu 块（其中被 GPU 缓冲指着 %llu 块），最脏三块 #%llu %llu MB / #%llu %llu MB / #%llu %llu MB；"
         "匿名块 %llu 块：已压缩换出 %llu MB、冷块（换出 ≥ 一半）%llu 块（其中被 GPU 缓冲指着 %llu 块）；可换位上限（两边都不算被指着的）%llu MB",
-        (unsigned long long)r[0], (unsigned long long)(r[1] >> 20), (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[8],
+        (unsigned long long)r[0], (unsigned long long)(r[1] >> 20), (unsigned long long)r[2], g_heat_streak, (unsigned long long)r[3], (unsigned long long)r[8],
         (unsigned long long)topi[0], (unsigned long long)(top[0] >> 20), (unsigned long long)topi[1], (unsigned long long)(top[1] >> 20),
         (unsigned long long)topi[2], (unsigned long long)(top[2] >> 20),
         (unsigned long long)r[4], (unsigned long long)(r[5] >> 20), (unsigned long long)r[6], (unsigned long long)r[9], (unsigned long long)(r[7] >> 20));

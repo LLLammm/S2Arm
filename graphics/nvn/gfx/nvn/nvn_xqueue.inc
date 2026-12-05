@@ -113,7 +113,7 @@ static void xq_state_load(const void *p) {
     const xq_state *x = p; memcpy(&S, &x->s, sizeof S); memcpy(&R, &x->r, sizeof R); g_rc_skip = x->rc_skip;
     for (size_t i = 0; i < x->nrc; i++) rc_note(x->rc[i], 1);
     for (int i = 0; i < 16; i++) if (x->vb[i].buf) res_add((__bridge id<MTLBuffer>)x->vb[i].buf);
-    res_commit(); g_xq_state_active = x;
+    g_xq_state_active = x;
     g_pso_dirty = g_dss_dirty = 1; args_dirty_all();
 }
 static void xq_state_deactivate(void) { g_xq_state_active = NULL; }
