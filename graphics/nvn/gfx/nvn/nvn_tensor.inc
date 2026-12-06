@@ -42,10 +42,9 @@ static NvDlss *g_tensor_fx[4];
     id<MTLTexture> depthTex, motionTex, prevColor;
     id<MTLTexture> luma[2], luma16[2];
     id<MTLBuffer> mvBlocks, mvCoarse, mvSad, mvFlag, mvArgs;
-    id mvTab;
     NSUInteger w, h, lastCW, lastCH;
     int qw, qh, bw, bh, cw16, ch16, cbw, cbh;
-    int curIdx, hasPrev;
+    int curIdx, hasPrev, ranCut, ring;
 }
 @end
 @implementation NvTensorTemp @end
@@ -76,15 +75,16 @@ static const char k_tensor_mv_msl[] =
 "    uint2 p = uint2(min(g.x * 4 + x, cw - 1), min(g.y * 4 + y, ch - 1));\n"
 "    float3 c = src.read(p).rgb; s += dot(c, float3(0.299f, 0.587f, 0.114f)); }\n"
 "  dst.write(float4(s / 16.0f, 0, 0, 0), g); }\n"
-"kernel void mv_down2(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+"kernel void mv_down2(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], constant uint4& lim [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
 "  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return; float s = 0;\n"
-"  for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) s += src.read(min(uint2(g.x * 4 + x, g.y * 4 + y), uint2(src.get_width() - 1, src.get_height() - 1))).r;\n"
+"  uint2 mx = uint2(max(lim.x, 1u) - 1, max(lim.y, 1u) - 1);\n"
+"  for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) s += src.read(min(uint2(g.x * 4 + x, g.y * 4 + y), mx)).r;\n"
 "  dst.write(float4(s / 16.0f, 0, 0, 0), g); }\n"
 "kernel void mv_match(texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> prev [[texture(1)]], device float2* out [[buffer(0)]], constant uint4& gm [[buffer(1)]],\n"
 "                     device const float2* pred [[buffer(2)]], constant uint2& pn [[buffer(3)]], device float* bs [[buffer(4)]],\n"
 "                     uint2 b [[threadgroup_position_in_grid]], uint2 t [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 "  threadgroup float blk[64]; threadgroup float win[40 * 40]; threadgroup uint part[32]; threadgroup float zp[64];\n"
-"  int W = cur.get_width(), H = cur.get_height(); int2 o = int2(b) * 8; int L = int(gm.z);\n"
+"  int W = min(int(cur.get_width()), int(gm.x) * 8), H = min(int(cur.get_height()), int(gm.y) * 8); int2 o = int2(b) * 8; int L = int(gm.z);\n"
 "  int2 pq = int2(0); if (pn.x) { uint2 pb = min(b / gm.w, pn - 1); pq = int2(round(pred[pb.y * pn.x + pb.x] / float(L))); }\n"
 "  if (li < 64) { int2 p = clamp(o + int2(li % 8, li / 8), int2(0), int2(W - 1, H - 1)); blk[li] = cur.read(uint2(p)).r; zp[li] = abs(blk[li] - prev.read(uint2(p)).r); }\n"
 "  for (uint k = li; k < 1600; k += 1024) { int2 q = clamp(o + pq + int2(int(k % 40) - 16, int(k / 40) - 16), int2(0), int2(W - 1, H - 1)); win[k] = prev.read(uint2(q)).r; }\n"
@@ -103,18 +103,19 @@ static const char k_tensor_mv_msl[] =
 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "  for (uint w = 128; w > 0; w >>= 1) { if (li < w) acc[li] += acc[li + w]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
 "  if (li == 0) flag[0] = acc[0] / float(max(n, 1u)) > th ? 1u : 0u; }\n"
-"kernel void mv_spread(device const float2* blk [[buffer(0)]], constant uint4& roi [[buffer(1)]], constant float& sign [[buffer(2)]], device const uint* flag [[buffer(3)]],\n"
+"kernel void mv_spread(device const float2* blk [[buffer(0)]], constant uint4& roi [[buffer(1)]], constant float2& ctl [[buffer(2)]], device const uint* flag [[buffer(3)]],\n"
 "                      texture2d<float, access::write> mv [[texture(0)]], texture2d<float, access::read> cur [[texture(1)]], texture2d<float, access::read> prev [[texture(2)]], uint2 g [[thread_position_in_grid]]) {\n"
 "  if (g.x >= mv.get_width() || g.y >= mv.get_height()) return;\n"
-"  if (flag[0] != 0 || g.x >= roi.x || g.y >= roi.y) { mv.write(float4(0), g); return; }\n"
+"  if (ctl.y != 0.0f || flag[0] != 0 || g.x >= roi.x || g.y >= roi.y) { mv.write(float4(0), g); return; }\n"
 "  uint2 nb = uint2(roi.z, roi.w);\n"
 "  float2 u = (float2(g) + 0.5f) / 32.0f - 0.5f; int2 i0 = int2(floor(u)); float2 t = u - float2(i0);\n"
 "  int2 a = clamp(i0, int2(0), int2(nb) - 1), c = clamp(i0 + 1, int2(0), int2(nb) - 1);\n"
 "  float2 v = mix(mix(blk[a.y * nb.x + a.x], blk[a.y * nb.x + c.x], t.x), mix(blk[c.y * nb.x + a.x], blk[c.y * nb.x + c.x], t.x), t.y);\n"
 "  if (all(abs(cur.read(g).rgb - prev.read(g).rgb) < 0.004f)) v = float2(0);\n"
-"  mv.write(float4(v * sign, 0, 0), g); }\n";
+"  mv.write(float4(v * ctl.x, 0, 0), g); }\n";
 
 static id<MTLComputePipelineState> g_tmv_depth, g_tmv_down, g_tmv_down2, g_tmv_match, g_tmv_cut, g_tmv_spread;
+static id g_tmv_tab;   // 经 rec_table 包装、常驻复用的参数表（同 tensor_sq_pass，满足 nvn_rec.h 不保留真表的约定，避免编码线程竞态）
 static int g_tmv_state;   // 0 = 未编, 1 = 就绪, -1 = 失败
 static int tensor_mv_ensure_pso(void) {
     if (g_tmv_state != 0) return g_tmv_state > 0;
@@ -127,8 +128,9 @@ static int tensor_mv_ensure_pso(void) {
     g_tmv_match = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_match"] error:&e];
     g_tmv_cut   = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_cut"] error:&e];
     g_tmv_spread = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_spread"] error:&e];
-    if (!g_tmv_depth || !g_tmv_down || !g_tmv_down2 || !g_tmv_match || !g_tmv_cut || !g_tmv_spread) {
-        g_tmv_state = -1; MLOG("【红】 张量核时域超分：光流管线创建失败 %s", e.localizedDescription.UTF8String); return 0;
+    g_tmv_tab = g_tmv_spread ? rec_table(tab_new(5, 3, 0, &e)) : nil;
+    if (!g_tmv_depth || !g_tmv_down || !g_tmv_down2 || !g_tmv_match || !g_tmv_cut || !g_tmv_spread || !g_tmv_tab) {
+        g_tmv_state = -1; MLOG("【红】 张量核时域超分：光流管线 / 参数表创建失败 %s", e.localizedDescription.UTF8String); return 0;
     }
     g_tmv_state = 1;
     return 1;
@@ -163,27 +165,23 @@ static NvTensorTemp *tensor_tp_create(MTLPixelFormat cf, NSUInteger W, NSUIntege
     tp->mvCoarse = [g_dev newBufferWithLength:(NSUInteger)(tp->cbw * tp->cbh) * 8 options:MTLResourceStorageModePrivate];
     tp->mvSad    = [g_dev newBufferWithLength:(NSUInteger)MAX(tp->bw * tp->bh, tp->cbw * tp->cbh) * 4 options:MTLResourceStorageModePrivate];
     tp->mvFlag   = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-    tp->mvArgs   = [g_dev newBufferWithLength:96 options:MTLResourceStorageModeShared];
-    NSError *te = nil;
-    tp->mvTab = tab_new(5, 3, 0, &te);
+    tp->mvArgs   = [g_dev newBufferWithLength:4 * 96 options:MTLResourceStorageModeShared];
     if (!tp->depthTex || !tp->motionTex || !tp->prevColor || !tp->luma[0] || !tp->luma[1] || !tp->luma16[0] || !tp->luma16[1]
-        || !tp->mvBlocks || !tp->mvCoarse || !tp->mvSad || !tp->mvFlag || !tp->mvArgs || !tp->mvTab) {
+        || !tp->mvBlocks || !tp->mvCoarse || !tp->mvSad || !tp->mvFlag || !tp->mvArgs) {
         tensor_tp_release(tp);
         return nil;
     }
     memset(tp->mvFlag.contents, 0, 4);
-    uint32_t *a = (uint32_t *)tp->mvArgs.contents;
-    memset(a, 0, 96);
-    // 0..15: roi (cw, ch, bw, bh); 16..31: coarse gm; 32..47: fine gm; 48..55: coarse pn(0,0); 56..63: fine pn(cbw, cbh); 64..67: cut threshold; 68..71: mv sign
-    a[4] = (uint32_t)tp->cbw; a[5] = (uint32_t)tp->cbh; a[6] = 16; a[7] = 1;
-    a[8] = (uint32_t)tp->bw;  a[9] = (uint32_t)tp->bh;  a[10] = 4; a[11] = 4;
-    a[14] = (uint32_t)tp->cbw; a[15] = (uint32_t)tp->cbh;
+    memset(tp->mvArgs.contents, 0, 4 * 96);
     float th = 0.12f;
     { const char *c = getenv("DM_NVN_TENSOR_CUT"); if (c && atof(c) > 0) th = (float)atof(c); }
     float sgn = 1.0f;
     { const char *c = getenv("DM_NVN_TENSOR_MV_SIGN"); if (c && *c) sgn = (float)atof(c); }
-    memcpy(&a[16], &th, 4);
-    memcpy(&a[17], &sgn, 4);
+    for (int s = 0; s < 4; s++) {
+        uint32_t *a = (uint32_t *)((uint8_t *)tp->mvArgs.contents + (size_t)s * 96);
+        memcpy(&a[16], &th, 4);
+        memcpy(&a[18], &sgn, 4);
+    }
     id<MTLResource> rs[] = { tp->depthTex, tp->motionTex, tp->prevColor, tp->luma[0], tp->luma[1], tp->luma16[0], tp->luma16[1],
                              tp->mvBlocks, tp->mvCoarse, tp->mvSad, tp->mvFlag, tp->mvArgs };
     for (size_t i = 0; i < sizeof rs / sizeof *rs; i++) res_add(rs[i]);
@@ -191,90 +189,101 @@ static NvTensorTemp *tensor_tp_create(MTLPixelFormat cf, NSUInteger W, NSUIntege
 }
 
 // 编码光流运动矢量（以及首帧常量深度初始化）：返回是否需要向 MetalFX 时域放大器发送 reset=1
+// 整套光流合并在单个计算编码器内（用 enc_c_dep 轻屏障衔接）、按当前动态分辨率有效区 (cw, ch) 派发，mvArgs 4 槽轮转避免 CPU/GPU 竞态
 static int tensor_tp_encode_mv(NvTensorTemp *tp, id<MTLTexture> in, NSUInteger cw, NSUInteger ch) {
     int reset = !tp->hasPrev || tp->lastCW != cw || tp->lastCH != ch;
-    uint32_t *a = (uint32_t *)tp->mvArgs.contents;
-    a[0] = (uint32_t)cw; a[1] = (uint32_t)ch; a[2] = (uint32_t)tp->bw; a[3] = (uint32_t)tp->bh;
+    int force_zero = reset;
+    int aqw = (int)MIN(MAX((cw + 3) / 4, 1ul), (NSUInteger)tp->qw);
+    int aqh = (int)MIN(MAX((ch + 3) / 4, 1ul), (NSUInteger)tp->qh);
+    int abw = MIN((aqw + 7) / 8, tp->bw);
+    int abh = MIN((aqh + 7) / 8, tp->bh);
+    int acw16 = MIN((aqw + 3) / 4, tp->cw16);
+    int ach16 = MIN((aqh + 3) / 4, tp->ch16);
+    int acbw = MIN((acw16 + 7) / 8, tp->cbw);
+    int acbh = MIN((ach16 + 7) / 8, tp->cbh);
+    NSUInteger ao = (NSUInteger)tp->ring * 96;
+    tp->ring = (tp->ring + 1) & 3;
+    uint32_t *a = (uint32_t *)((uint8_t *)tp->mvArgs.contents + ao);
+    // 0..15: roi; 16..31: coarse gm; 32..47: fine gm; 48..55: coarse pn(0,0); 56..63: fine pn; 64..67: th; 72..79: float2(sgn, force_zero); 80..95: lim(aqw, aqh, acw16, ach16)
+    a[0] = (uint32_t)cw; a[1] = (uint32_t)ch; a[2] = (uint32_t)abw; a[3] = (uint32_t)abh;
+    a[4] = (uint32_t)acbw; a[5] = (uint32_t)acbh; a[6] = 16; a[7] = 1;
+    a[8] = (uint32_t)abw;  a[9] = (uint32_t)abh;  a[10] = 4; a[11] = 4;
+    a[12] = 0; a[13] = 0;
+    a[14] = (uint32_t)acbw; a[15] = (uint32_t)acbh;
+    float fz = force_zero ? 1.0f : 0.0f;
+    memcpy(&a[19], &fz, 4);
+    a[20] = (uint32_t)aqw; a[21] = (uint32_t)aqh; a[22] = (uint32_t)acw16; a[23] = (uint32_t)ach16;
+
+    id ce = enc_c_begin(NULL);
+    enc_c_table(ce, g_tmv_tab);
     // 首帧同时填好常量深度图（1.0f）
     if (!tp->hasPrev) {
-        id ce = enc_c_begin(NULL);
-        enc_c_table(ce, tp->mvTab);
-        tab_tex(tp->mvTab, tp->depthTex, 0);
+        tab_tex(g_tmv_tab, tp->depthTex, 0);
         [ce setComputePipelineState:g_tmv_depth];
         enc_c_dispatch(ce, MTLSizeMake((tp->w + 15) / 16, (tp->h + 15) / 16, 1), MTLSizeMake(16, 16, 1));
-        enc_c_end(ce);
     }
     int cur = tp->curIdx, prev = cur ^ 1;
-    // 1. 当前帧下采样到 1/4 和 1/16 亮度图
-    {
-        id ce = enc_c_begin(NULL);
-        enc_c_table(ce, tp->mvTab);
-        tab_tex(tp->mvTab, in, 0); tab_tex(tp->mvTab, tp->luma[cur], 1);
-        tab_buf(tp->mvTab, tp->mvArgs, 0, 0);
-        [ce setComputePipelineState:g_tmv_down];
-        enc_c_dispatch(ce, MTLSizeMake(((NSUInteger)tp->qw + 15) / 16, ((NSUInteger)tp->qh + 15) / 16, 1), MTLSizeMake(16, 16, 1));
-        enc_c_end(ce);
-    }
-    {
-        id ce = enc_c_begin(NULL);
-        enc_c_table(ce, tp->mvTab);
-        tab_tex(tp->mvTab, tp->luma[cur], 0); tab_tex(tp->mvTab, tp->luma16[cur], 1);
-        [ce setComputePipelineState:g_tmv_down2];
-        enc_c_dispatch(ce, MTLSizeMake(((NSUInteger)tp->cw16 + 15) / 16, ((NSUInteger)tp->ch16 + 15) / 16, 1), MTLSizeMake(16, 16, 1));
-        enc_c_end(ce);
-    }
-    if (reset) {
-        // 首帧或动态分辨率切换：标记 mvFlag=1，让 mv_spread 写出全零运动矢量
-        uint32_t one = 1; memcpy(tp->mvFlag.contents, &one, 4);
-    } else {
+    // 1. 当前帧下采样到 1/4 和 1/16 亮度图（仅覆盖当前有效块区）
+    NSUInteger dw = MIN((NSUInteger)abw * 8, (NSUInteger)tp->qw);
+    NSUInteger dh = MIN((NSUInteger)abh * 8, (NSUInteger)tp->qh);
+    tab_tex(g_tmv_tab, in, 0); tab_tex(g_tmv_tab, tp->luma[cur], 1);
+    tab_buf(g_tmv_tab, tp->mvArgs, ao + 0, 0);
+    [ce setComputePipelineState:g_tmv_down];
+    enc_c_dispatch(ce, MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+    enc_c_dep(ce);
+
+    NSUInteger d2w = MIN((NSUInteger)acbw * 8, (NSUInteger)tp->cw16);
+    NSUInteger d2h = MIN((NSUInteger)acbh * 8, (NSUInteger)tp->ch16);
+    tab_tex(g_tmv_tab, tp->luma[cur], 0); tab_tex(g_tmv_tab, tp->luma16[cur], 1);
+    tab_buf(g_tmv_tab, tp->mvArgs, ao + 80, 0);
+    [ce setComputePipelineState:g_tmv_down2];
+    enc_c_dispatch(ce, MTLSizeMake((d2w + 15) / 16, (d2h + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+
+    if (!force_zero) {
+        enc_c_dep(ce);
         // 2. 粗层 1/16 块匹配
-        {
-            id ce = enc_c_begin(NULL);
-            enc_c_table(ce, tp->mvTab);
-            tab_tex(tp->mvTab, tp->luma16[cur], 0); tab_tex(tp->mvTab, tp->luma16[prev], 1);
-            tab_buf(tp->mvTab, tp->mvCoarse, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 16, 1);
-            tab_buf(tp->mvTab, tp->mvCoarse, 0, 2); tab_buf(tp->mvTab, tp->mvArgs, 48, 3);
-            tab_buf(tp->mvTab, tp->mvSad, 0, 4);
-            [ce setComputePipelineState:g_tmv_match];
-            enc_c_dispatch(ce, MTLSizeMake((NSUInteger)tp->cbw, (NSUInteger)tp->cbh, 1), MTLSizeMake(32, 32, 1));
-            enc_c_end(ce);
+        tab_tex(g_tmv_tab, tp->luma16[cur], 0); tab_tex(g_tmv_tab, tp->luma16[prev], 1);
+        tab_buf(g_tmv_tab, tp->mvCoarse, 0, 0); tab_buf(g_tmv_tab, tp->mvArgs, ao + 16, 1);
+        tab_buf(g_tmv_tab, tp->mvCoarse, 0, 2); tab_buf(g_tmv_tab, tp->mvArgs, ao + 48, 3);
+        tab_buf(g_tmv_tab, tp->mvSad, 0, 4);
+        [ce setComputePipelineState:g_tmv_match];
+        enc_c_dispatch(ce, MTLSizeMake((NSUInteger)acbw, (NSUInteger)acbh, 1), MTLSizeMake(32, 32, 1));
+        enc_c_dep(ce);
+
+        // 3. 切镜头判定（读取上一帧 GPU 判定结果触发 reset；不由 CPU 回写 mvFlag，避免与在飞帧竞态）
+        if (tp->ranCut) {
+            uint32_t prev_cut = 0; memcpy(&prev_cut, tp->mvFlag.contents, 4);
+            if (prev_cut) reset = 1;
         }
-        // 3. 切镜头判定（读取上一帧结果也可触发本帧 reset，同时本次判定写入 mvFlag 供 mv_spread 清零）
-        uint32_t prev_cut = 0; memcpy(&prev_cut, tp->mvFlag.contents, 4);
-        if (prev_cut) reset = 1;
-        {
-            id ce = enc_c_begin(NULL);
-            enc_c_table(ce, tp->mvTab);
-            tab_buf(tp->mvTab, tp->mvSad, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 16, 1);
-            tab_buf(tp->mvTab, tp->mvArgs, 64, 2); tab_buf(tp->mvTab, tp->mvFlag, 0, 3);
-            [ce setComputePipelineState:g_tmv_cut];
-            enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-            enc_c_end(ce);
-        }
+        tab_buf(g_tmv_tab, tp->mvSad, 0, 0); tab_buf(g_tmv_tab, tp->mvArgs, ao + 16, 1);
+        tab_buf(g_tmv_tab, tp->mvArgs, ao + 64, 2); tab_buf(g_tmv_tab, tp->mvFlag, 0, 3);
+        [ce setComputePipelineState:g_tmv_cut];
+        enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        enc_c_dep(ce);
+
         // 4. 细层 1/4 块匹配
-        {
-            id ce = enc_c_begin(NULL);
-            enc_c_table(ce, tp->mvTab);
-            tab_tex(tp->mvTab, tp->luma[cur], 0); tab_tex(tp->mvTab, tp->luma[prev], 1);
-            tab_buf(tp->mvTab, tp->mvBlocks, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 32, 1);
-            tab_buf(tp->mvTab, tp->mvCoarse, 0, 2); tab_buf(tp->mvTab, tp->mvArgs, 56, 3);
-            tab_buf(tp->mvTab, tp->mvSad, 0, 4);
-            [ce setComputePipelineState:g_tmv_match];
-            enc_c_dispatch(ce, MTLSizeMake((NSUInteger)tp->bw, (NSUInteger)tp->bh, 1), MTLSizeMake(32, 32, 1));
-            enc_c_end(ce);
-        }
+        tab_tex(g_tmv_tab, tp->luma[cur], 0); tab_tex(g_tmv_tab, tp->luma[prev], 1);
+        tab_buf(g_tmv_tab, tp->mvBlocks, 0, 0); tab_buf(g_tmv_tab, tp->mvArgs, ao + 32, 1);
+        tab_buf(g_tmv_tab, tp->mvCoarse, 0, 2); tab_buf(g_tmv_tab, tp->mvArgs, ao + 56, 3);
+        tab_buf(g_tmv_tab, tp->mvSad, 0, 4);
+        [ce setComputePipelineState:g_tmv_match];
+        enc_c_dispatch(ce, MTLSizeMake((NSUInteger)abw, (NSUInteger)abh, 1), MTLSizeMake(32, 32, 1));
+        enc_c_dep(ce);
+        tp->ranCut = 1;
+    } else {
+        enc_c_dep(ce);
+        tp->ranCut = 0;
     }
-    // 5. 铺开运动矢量图（静止像素自动归零，切镜头/重置时全零）
-    {
-        id ce = enc_c_begin(NULL);
-        enc_c_table(ce, tp->mvTab);
-        tab_buf(tp->mvTab, tp->mvBlocks, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 0, 1);
-        tab_buf(tp->mvTab, tp->mvArgs, 68, 2); tab_buf(tp->mvTab, tp->mvFlag, 0, 3);
-        tab_tex(tp->mvTab, tp->motionTex, 0); tab_tex(tp->mvTab, in, 1); tab_tex(tp->mvTab, tp->prevColor, 2);
-        [ce setComputePipelineState:g_tmv_spread];
-        enc_c_dispatch(ce, MTLSizeMake((tp->w + 15) / 16, (tp->h + 15) / 16, 1), MTLSizeMake(16, 16, 1));
-        enc_c_end(ce);
-    }
+
+    // 5. 铺开运动矢量图（静止像素自动归零，切镜头/重置时全零；非重置帧仅写当前有效区 cw x ch）
+    NSUInteger sw = force_zero ? tp->w : cw, sh = force_zero ? tp->h : ch;
+    tab_buf(g_tmv_tab, tp->mvBlocks, 0, 0); tab_buf(g_tmv_tab, tp->mvArgs, ao + 0, 1);
+    tab_buf(g_tmv_tab, tp->mvArgs, ao + 72, 2); tab_buf(g_tmv_tab, tp->mvFlag, 0, 3);
+    tab_tex(g_tmv_tab, tp->motionTex, 0); tab_tex(g_tmv_tab, in, 1); tab_tex(g_tmv_tab, tp->prevColor, 2);
+    [ce setComputePipelineState:g_tmv_spread];
+    enc_c_dispatch(ce, MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+    enc_c_end(ce);
+
     args_dirty_all();
     tp->curIdx ^= 1;
     tp->lastCW = cw; tp->lastCH = ch; tp->hasPrev = 1;
