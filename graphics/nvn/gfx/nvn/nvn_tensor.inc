@@ -500,6 +500,16 @@ static NvDlss *tensor_scaler_for(MTLPixelFormat cf, NSUInteger cw, NSUInteger ch
     id<MTLFence> fence = m4 ? [g_dev newFence] : g_fence3;
     if (spatial) [(id<MTLFXSpatialScalerBase>)sc setFence:fence];
     else [(id<MTLFXTemporalScalerBase>)sc setFence:fence];
+    if (!spatial) {
+        // 显存保护：全局只保留当前活跃的 1 套时域放大器及 6 张私有纹理，切分辨率/格式时立刻释放旧套（省 300–600 MB，防 iOS 8 GB Jetsam OOM）
+        for (int i = 0; i < 4; i++) {
+            if (g_tensor_fx[i] && !g_tensor_fx[i]->spatial) {
+                defer_obj_unref(g_tensor_fx[i]->scaler);
+                g_tensor_fx[i] = nil;
+                if (g_tensor_tp[i]) { tensor_tp_release(g_tensor_tp[i]); g_tensor_tp[i] = nil; }
+            }
+        }
+    }
     int slot = (int)(g_tensor_up % 4); for (int i = 0; i < 4; i++) if (!g_tensor_fx[i]) { slot = i; break; }
     if (g_tensor_fx[slot]) defer_obj_unref(g_tensor_fx[slot]->scaler);
     if (g_tensor_tp[slot]) { tensor_tp_release(g_tensor_tp[slot]); g_tensor_tp[slot] = nil; }
@@ -577,6 +587,7 @@ static void tensor_standin(NvShader *cs) {
     if (rect && !(cs->tensor_log & 8)) { cs->tensor_log |= 8; MLOG("张量核网络顶替：%s 按本次推常量取有效区域：输入 %lux%lu 里的 %lux%lu → 输出 %lux%lu 的 (%lu,%lu) 起 %lux%lu", cs->key,
         (unsigned long)c.width, (unsigned long)c.height, (unsigned long)rc[0], (unsigned long)rc[1], (unsigned long)o.width, (unsigned long)o.height, (unsigned long)rc[2], (unsigned long)rc[3], (unsigned long)rc[4], (unsigned long)rc[5]); }
     int part = rc[2] || rc[3] || rc[4] != o.width || rc[5] != o.height;   // 输出只写一块：MetalFX 先写同尺寸临时图
+    int copy_back = part;
     id<MTLTexture> ot = o;
     if (part && !(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
     int fuse_fix = dom && (src.width != ot.width || src.height != ot.height) && rc[0] == src.width && rc[1] == src.height;
@@ -591,7 +602,12 @@ static void tensor_standin(NvShader *cs) {
         if (part && (ot.usage & ou) != ou) { g_tensor_red++; RED_ONCE(165, "张量核网络顶替：MetalFX 要的输出用途 %#lx 临时图没有，输出图这一遍不写", (unsigned long)ou); return; }
         c = dlss_usage(tc, c, MTLTextureUsageShaderRead);
         if (!crop) src = c;
-        if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);
+        if (!part && !f->spatial && (o.usage & ou) != ou) {
+            // 时域输出要 ShaderWrite，若目标贴图（如别名重建的 ser=4283）不带 ShaderWrite，写复用临时图再 blit 拷回，避免每帧 tex_upgrade + GPU 等待超时
+            if (!(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], ou | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
+            o = dlss_usage(to, o, MTLTextureUsageShaderRead);
+            copy_back = 1;
+        } else if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);
         else ot = o = dlss_usage(to, o, ou);
         fk = tensor_fix_get(MTLPixelFormatRGBA16Float, f->iw, f->ih, rc[0], rc[1], cu | MTLTextureUsageShaderWrite, &need_clear);
         if (fk < 0) { g_tensor_red++; return; }
@@ -611,7 +627,11 @@ static void tensor_standin(NvShader *cs) {
             if (!crop) src = c;
             if ((in.usage & cu) != cu) { g_tensor_red++; RED_ONCE(164, "张量核网络顶替：MetalFX 要的输入用途 %#lx 平方 / 裁块临时图没有，输出图这一遍不写", (unsigned long)cu); return; }
         }
-        if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);   // 拷贝目标：拷贝不要额外用途，只保证它已解析
+        if (!part && !f->spatial && (o.usage & ou) != ou) {
+            if (!(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], ou | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
+            o = dlss_usage(to, o, MTLTextureUsageShaderRead);
+            copy_back = 1;
+        } else if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);   // 拷贝目标：拷贝不要额外用途，只保证它已解析
         else ot = o = dlss_usage(to, o, ou);
     }
     zskip_del(to->serial);
@@ -664,7 +684,7 @@ static void tensor_standin(NvShader *cs) {
         enc_b_copy_texture(blit(), in, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(rc[0], rc[1], 1), tp->prevColor, 0, 0, MTLOriginMake(0, 0, 0));
         enc_close_blit();
     }
-    if (part) {   // 拷贝编码器开时等此前全部工作（含 MetalFX），把临时图拷到输出区域起点
+    if (copy_back) {   // 拷贝编码器开时等此前全部工作（含 MetalFX），把临时图拷到输出区域起点
         enc_b_copy_texture(blit(), ot, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(rc[4], rc[5], 1), o, 0, 0, MTLOriginMake(rc[2], rc[3], 0));
         enc_close_blit();
     }

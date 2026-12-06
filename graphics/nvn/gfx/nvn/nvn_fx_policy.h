@@ -8,6 +8,7 @@
 static inline int nvn_fx_temporal_decide(const char *env, int has_temporal_class, double scale, double max_scale) {
     if (env && *env && env[0] == '0' && env[1] == '\0') return 0;
     if (!has_temporal_class) return 0;
+    if (scale <= 1.0 + 1e-3) return 0;
     if (max_scale > 0.0 && scale > max_scale + 1e-3) return 0;
     return 1;
 }

@@ -17,26 +17,31 @@ static int g_fail = 0;
 } while (0)
 
 static void test_sh_release_policy(void) {
-    // 1. iOS 大地址设备（低区最大空洞 20 GB / 4096 MB）默认保留不放库，消除局内 961 次同步补回卡顿
-    CHECK(nvn_sh_release_decide(NULL, 1, 20480ull << 20) == 0, "iOS 20GB hole should keep shader libs");
-    CHECK(nvn_sh_release_decide(NULL, 1, 4096ull << 20) == 0, "iOS 4096MB hole boundary should keep shader libs");
-    // 2. iOS 低区紧张设备（< 4096 MB，或查不到=0）仍按原策略放库，防 iPad mini 6 低区耗尽
-    CHECK(nvn_sh_release_decide(NULL, 1, 4095ull << 20) == 1, "iOS 4095MB hole should release shader libs");
-    CHECK(nvn_sh_release_decide(NULL, 1, 1024ull << 20) == 1, "iOS 1GB hole should release shader libs");
-    CHECK(nvn_sh_release_decide(NULL, 1, 0) == 1, "iOS unknown hole (0) should release shader libs");
-    // 3. macOS 默认不放库
-    CHECK(nvn_sh_release_decide(NULL, 0, 0) == 0, "macOS should keep shader libs by default");
-    // 4. 环境变量显式覆盖
-    CHECK(nvn_sh_release_decide("1", 1, 20480ull << 20) == 1, "DM_NVN_SH_RELEASE=1 forces release on iOS");
-    CHECK(nvn_sh_release_decide("0", 1, 512ull << 20) == 0, "DM_NVN_SH_RELEASE=0 forces keep on iOS");
-    CHECK(nvn_sh_release_decide("1", 0, 0) == 1, "DM_NVN_SH_RELEASE=1 forces release on macOS");
+    // 1. iOS 大地址设备且物理内存充裕（mem_tight=0，低区最大空洞 20 GB / 4096 MB）默认保留不放库
+    CHECK(nvn_sh_release_decide(NULL, 1, 20480ull << 20, 0) == 0, "iOS 20GB hole & non-tight should keep shader libs");
+    CHECK(nvn_sh_release_decide(NULL, 1, 4096ull << 20, 0) == 0, "iOS 4096MB hole boundary & non-tight should keep shader libs");
+    // 2. iOS 物理内存吃紧（文件后备溢出 mem_tight=1）即使低区空洞大也要放库，防 8 GB Jetsam OOM
+    CHECK(nvn_sh_release_decide(NULL, 1, 20480ull << 20, 1) == 1, "iOS mem_tight=1 must release shader libs to avoid OOM");
+    // 3. iOS 低区紧张设备（< 4096 MB，或查不到=0）仍按原策略放库，防 iPad mini 6 低区耗尽
+    CHECK(nvn_sh_release_decide(NULL, 1, 4095ull << 20, 0) == 1, "iOS 4095MB hole should release shader libs");
+    CHECK(nvn_sh_release_decide(NULL, 1, 1024ull << 20, 0) == 1, "iOS 1GB hole should release shader libs");
+    CHECK(nvn_sh_release_decide(NULL, 1, 0, 0) == 1, "iOS unknown hole (0) should release shader libs");
+    // 4. macOS 默认不放库
+    CHECK(nvn_sh_release_decide(NULL, 0, 0, 1) == 0, "macOS should keep shader libs by default");
+    // 5. 环境变量显式覆盖
+    CHECK(nvn_sh_release_decide("1", 1, 20480ull << 20, 0) == 1, "DM_NVN_SH_RELEASE=1 forces release on iOS");
+    CHECK(nvn_sh_release_decide("0", 1, 512ull << 20, 1) == 0, "DM_NVN_SH_RELEASE=0 forces keep on iOS");
+    CHECK(nvn_sh_release_decide("1", 0, 0, 0) == 1, "DM_NVN_SH_RELEASE=1 forces release on macOS");
 }
 
 static void test_fx_temporal_policy(void) {
-    // 默认开启时域超分（设备支持且倍率不超过上限）
+    // 默认开启时域超分（设备支持、确实在放大 >1.0x 且倍率不超过上限）
     CHECK(nvn_fx_temporal_decide(NULL, 1, 1.5, 3.0) == 1, "default 1.5x <= 3.0x should use temporal");
     CHECK(nvn_fx_temporal_decide(NULL, 1, 2.25, 3.0) == 1, "default 2.25x <= 3.0x should use temporal");
     CHECK(nvn_fx_temporal_decide(NULL, 1, 3.0, 3.0) == 1, "boundary 3.0x <= 3.0x should use temporal");
+    // 1.0x（不放大）不走时域放大，省下整套时域历史显存
+    CHECK(nvn_fx_temporal_decide(NULL, 1, 1.0, 3.0) == 0, "1.0x no-upscale must skip temporal");
+    CHECK(nvn_fx_temporal_decide("1", 1, 1.0, 3.0) == 0, "1.0x must skip temporal even with env=1");
     // 倍率超过设备时域上限 → 安全回退空间放大
     CHECK(nvn_fx_temporal_decide(NULL, 1, 3.5, 3.0) == 0, "3.5x > 3.0x must fallback to spatial");
     // 设备不支持时域放大 → 安全回退空间放大

@@ -9,9 +9,10 @@
 
 enum { NVN_SH_KEEP_HOLE_MB = 4096 };
 
-static inline int nvn_sh_release_decide(const char *env, int is_ios, uint64_t largest_hole_bytes) {
+static inline int nvn_sh_release_decide(const char *env, int is_ios, uint64_t largest_hole_bytes, int mem_tight) {
     if (env && *env) return atoi(env) > 0;
     if (!is_ios) return 0;
+    if (mem_tight) return 1;
     if (largest_hole_bytes >= ((uint64_t)NVN_SH_KEEP_HOLE_MB << 20)) return 0;
     return 1;
 }
