@@ -54,7 +54,36 @@ __attribute__((visibility("default"))) void s2a_fi_set_live(int on) { atomic_sto
 // 显示链跟着「这一帧补不补」走（审计 P1-188）：补 → 0（补帧任务自己取画布）；玩家局中关补帧 / 社区帧率补丁接手 → 回到不补帧时的出图方式（g_link_base），
 //   原出图路径照旧有显示链。补丁要的 120 Hz 链（2）归补丁管（runtime/src/cpatch.c fps_link），这里不动。切换由 link_sync 每帧对齐，
 //   显示链挂图层前等经典出图与在途补帧都交完（g_link_owns_layer，#ee56e7）
+//   iOS ProMotion 120 Hz 屏补 45→90 帧时（period < 28 ms），CAMetalDisplayLink 关闭后系统会把合成器降回 60 Hz，
+//   用一条不碰画布的轻量 CADisplayLink 维持 80–120 Hz 刷新率提示，防止 45 帧补帧被硬锁 60 Hz
+#if TARGET_OS_IPHONE
+@interface DmFiRateHint : NSObject
+@end
+@implementation DmFiRateHint
+- (void)tick:(CADisplayLink *)link { (void)link; }
+@end
+static void fi_rate_hint(int active_120) {
+    static _Atomic int want = -1;
+    int prev = atomic_exchange(&want, active_120 ? 1 : 0);
+    if (prev == (active_120 ? 1 : 0)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static CADisplayLink *dl;
+        static DmFiRateHint *target;
+        if (!dl) {
+            target = [DmFiRateHint new];
+            dl = [CADisplayLink displayLinkWithTarget:target selector:@selector(tick:)];
+            dl.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+            dl.paused = YES;
+            [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+        dl.paused = atomic_load(&want) == 0;
+    });
+}
+#else
+static void fi_rate_hint(int active_120) { (void)active_120; }
+#endif
 static void fi_link_follow(int fi) {
+    if (!fi) fi_rate_hint(0);
     if (g_link_explicit_2) return;
     int want = fi ? 0 : g_link_base;
     if (g_dm_present_link != want) { MLOG("present frame interpolation: display link %s", want ? "back on (not interpolating)" : "off (interpolating)"); g_dm_present_link = want; }
@@ -444,14 +473,19 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
         } else f->last_seq = UINT64_MAX;   // 输入图没写成：下一帧不跟它配对
     } else f->last_seq = UINT64_MAX;
     // 真帧（游戏原图直接画进画布）：有补出的帧就隔半个游戏周期再上
+    // 120 Hz 屏补 45→90 帧（period ~22.2 ms，half ~11.1 ms）时，presentAfterMinimumDuration 传 11.1 ms 会超出一拍 8.33 ms 而被合成器强制推到 2 拍 16.67 ms，
+    // 导致每两帧必丢一帧、硬锁 60 Hz；压到 7.5 ms（< 8.33 ms）让真帧能在下一拍（8.33 ms）准时上屏、跑满 80–90 Hz
     double half = period > 0 ? period / 2 : 1.0 / 60;
+    int scr = nvn_be_display_hz();
+    fi_rate_hint(scr >= 120 && period > 0 && period < 0.028);
+    double min_dur = (scr >= 120 && half > 0.0085 && half < 0.014) ? 0.0075 : half;
     id<CAMetalDrawable> dr = [layer nextDrawable];
     if (dr && fi_commit(f, 2, dr, ^int(id cb) {
             if (g_present_fsr && !dup) { int fr = present_fsr_encode(cb, src, dr.texture, crop, FSR_SLOT_FI_REAL, flip, YES, 0, f->uv[3], f->tab[3], f); if (fr >= 0) return fr; }   // FSR 1，真帧
             return present_blit_m4(cb, src, dr.texture, crop, f->uv[3], f->tab[3], flip, 1); }, ^(int ok2, double gms) { (void)ok2; (void)gms; fi_ticket_done(ticket); })) {
 #if !TARGET_OS_SIMULATOR
         present_note(dr, ticket); fi_count_on(dr, &g_fi_on_real);
-        if (mid_shown) [dr presentAfterMinimumDuration:half]; else [dr present];
+        if (mid_shown) [dr presentAfterMinimumDuration:min_dur]; else [dr present];
 #else
         [dr present];
 #endif

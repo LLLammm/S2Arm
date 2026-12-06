@@ -349,7 +349,14 @@ int main(void) {
         int c0 = open_write(C, 32 * MB, 0x56);
         CHECK(a0 == 0 && b0 == 0 && zA == 1 && c0 == 0 && s2a_guest_in_file(C, 16384) == 0,
               "⑰ 整块还掉匿名块 A 后归还额度：C 分到匿名（zA=%d、in_file(C)=%d、文件字节 %d）", zA, s2a_guest_in_file(C, 16384), file_byte(C));
-        // ⑲ 降级：此刻 B、C 占满 64 MB 匿名，D 溢进文件；把 B 降级成文件，内容保留、写入文件、释放 32 MB 匿名额度；有 GPU 别名时拒绝降级
+        // ⑰b 分段释放（最后一段还掉后整块已全 PROT_NONE）：同样回收额度
+        int c1 = open_write(C, 32 * MB, 0x57);
+        int zC1 = s2a_guest_zero(C, 16 * MB);
+        int zC2 = s2a_guest_zero(C + 16 * MB, 16 * MB);
+        int a1 = open_write(A, 32 * MB, 0x13);
+        CHECK(c1 == 0 && zC1 == 0 && zC2 == 0 && a1 == 0 && s2a_guest_in_file(A, 16384) == 0,
+              "⑰b 分两半还掉匿名块 C 后同样回收额度：A 分到匿名（in_file(A)=%d）", s2a_guest_in_file(A, 16384));
+        // ⑲ 降级：此刻 A、B 占满 64 MB 匿名，D 溢进文件；把 B 降级成文件，内容保留、写入文件、释放 32 MB 匿名额度；有 GPU 别名时拒绝降级
         int d0 = open_write(D, 32 * MB, 0x78);
         CHECK(d0 == 1 && s2a_guest_in_file(D, 16384) == 1, "⑲ 满预算后 D 溢进文件");
         g_alias_lo = B + 4096; g_alias_hi = B + 8192;

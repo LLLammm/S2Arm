@@ -72,8 +72,9 @@ static uint8_t *g_cflip;   // 每块一字节：挖区里的块因余量逼近�
 static uint8_t *g_gtouch;   // 每块一字节：游戏放开过（s2a_guest_commit 见过）= 1。心跳记需求（s2a_guest_file_live）只扫这些块（#1842 后续：整段 34 GB 每 10 秒扫一遍）
 static uint8_t *g_gpin;     // 每块一字节：已建或正在建零拷贝 GPU 缓冲的块 = 1，冷降级不可触碰
 static int g_budget_explicit;   // 1 = S2A_GUEST_FILE_ANON_BUDGET_MB 显式设定，不做局内动态预算调整
-static uint64_t g_budget_cap;   // 本局匿名预算硬上限（room - margin，受天花板与物理上限约束）
+static uint64_t g_budget_cap, g_boot_budget;   // 本局匿名预算硬上限；起局基准预算（不把局内上调写入持久记录）
 static uint64_t g_reclaim_n, g_demote_n, g_promote_n, g_demote_skip_n, g_promote_skip_n;   // 局内释放回收 / 冷块降级 / 热池提升及跳过块数（日志）
+static uint64_t g_demote_skip_why[6];   // 0=seg超限 1=执行权 2=最大权 3=当前权(如PROT_READ写跟踪) 4=共享别名 5=其它
 static int gchunk_alloc(uint8_t st) {
     free(g_gchunk); free(g_gtouch); free(g_cflip); free(g_gpin); g_gchunk_n = (g_size + GCHUNK - 1) / GCHUNK;
     g_gchunk = malloc(g_gchunk_n ? g_gchunk_n : 1); g_gtouch = calloc(g_gchunk_n ? g_gchunk_n : 1, 1);
@@ -477,9 +478,10 @@ void s2a_guest_budget_note(uint64_t avail) {
       if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS) {
           uint64_t fp = (uint64_t)vi.phys_footprint, h = fp > g_anon_used ? fp - g_anon_used : 0;
           if (h > g_host_peak) { hostup = h >= g_host_peak + GCHUNK; g_host_peak = h; } } }
-    if (avail < g_hmin) { if (budget_rec_write(g_anon_budget, avail)) g_hmin = avail; }
-    else if (hostup) budget_rec_write(g_anon_budget, g_hmin == UINT64_MAX ? avail : g_hmin);
-    else if (g_bbeats == GMEM_BEATS_MIN) budget_rec_write(g_anon_budget, g_hmin);   // 够长了：记一笔次数（往上抬要它）
+    uint64_t persist_b = (!g_budget_explicit && g_boot_budget && g_anon_budget > g_boot_budget) ? g_boot_budget : g_anon_budget;
+    if (avail < g_hmin) { if (budget_rec_write(persist_b, avail)) g_hmin = avail; }
+    else if (hostup) budget_rec_write(persist_b, g_hmin == UINT64_MAX ? avail : g_hmin);
+    else if (g_bbeats == GMEM_BEATS_MIN) budget_rec_write(persist_b, g_hmin);   // 够长了：记一笔次数（往上抬要它）
 }
 // 记录文件名（11-22 span_peak → span_peak2）：起改按贴顶规则记（s2a_span_learn_ok），旧 span_peak 里混着贴顶的假跨度（分不出真假、没记越界 / 远端），一律不读、重学；
 //   首局知识由同规则重生成的种子表（tools/span_seed.py）给
@@ -812,7 +814,18 @@ static void guest_file_map(uint64_t room) {
     g_rec_off = be && *be && !budget;   // 显式设 0 的对照局不写预算记录
     g_budget_explicit = be && *be;
     g_budget_cap = room > margin ? room - margin : 0;
+#ifdef __IPHONE_OS_VERSION_MIN_REQUIRED
+    if (!g_budget_explicit && budget) {
+        uint64_t pcap = s2a_guest_phys_cap(phys_mem(), 2560ull << 20, env_mb("S2A_GUEST_PHYS_RESERVE_MB", 3072));
+        if (pcap && budget > pcap) {
+            LOG("客体内存文件后备：起局预算按物理页缓存安全余量封顶 %llu → %llu MB", (unsigned long long)(budget >> 20), (unsigned long long)(pcap >> 20));
+            budget = pcap;
+        }
+    }
+#endif
+    g_boot_budget = budget;
     g_reclaim_n = g_demote_n = g_promote_n = g_demote_skip_n = g_promote_skip_n = 0;
+    memset(g_demote_skip_why, 0, sizeof g_demote_skip_why);
     if (!gchunk_alloc(budget ? GC_UNDEC : GC_FILE)) { LOG("【红】客体内存文件后备：块状态表分配失败，照旧用匿名内存"); close(fd); return; }
     if (budget) {   // 溢出模式：窗口保持匿名占位
         g_gwhole = 0; g_anon_budget = budget; g_anon_used = 0; g_gfd = fd;
@@ -1042,7 +1055,7 @@ static void budget_adapt_now(uint64_t max_grow) {
     if (g_budget_ceil && (!cap || g_budget_ceil < cap)) cap = g_budget_ceil;
     { const char *pv = getenv("S2A_GUEST_PHYS_MB"); uint64_t ph = pv && *pv ? strtoull(pv, NULL, 10) << 20 : phys_mem();
       uint64_t h_est = g_host_peak > (2560ull << 20) ? g_host_peak : (2560ull << 20);
-      uint64_t pcap = s2a_guest_phys_cap(ph, h_est, env_mb("S2A_GUEST_PHYS_RESERVE_MB", 2048));
+      uint64_t pcap = s2a_guest_phys_cap(ph, h_est, env_mb("S2A_GUEST_PHYS_RESERVE_MB", 3072));
       if (pcap && (!cap || pcap < cap)) cap = pcap; }
     uint64_t grow_fl = env_mb("S2A_GUEST_ANON_GROW_FLOOR_MB", 2560);
     uint64_t shrink_fl = env_mb("S2A_GUEST_ANON_SHRINK_FLOOR_MB", 1792);
@@ -1098,40 +1111,55 @@ int s2a_vawin_mig_fault(uint64_t addr, int is_write) {
     while (atomic_load_explicit(&g_mig_state, memory_order_acquire) == 2) mig_yield();
     return 1;
 }
-typedef struct { uint64_t lo, hi; int rw; } mig_seg;
-static int mig_collect_segs(uint64_t cl, uint64_t ch, int want_file, mig_seg *segs, int max_segs, uint64_t *total_rw) {
-    int n = 0; *total_rw = 0;
+enum { MIG_MAX_SEGS = 1024 };
+enum { MIG_NONE = 0, MIG_RW = 1, MIG_RO = 2, MIG_KEEP = 3 };
+typedef struct { uint64_t lo, hi; int op; } mig_seg;
+static int mig_collect_segs(uint64_t cl, uint64_t ch, int want_file, mig_seg *segs, int max_segs, uint64_t *total_rw, int *why) {
+    int n = 0; *total_rw = 0; *why = 5;
     for (vm_address_t a = (vm_address_t)cl; a < ch; ) {
         vm_address_t r = a; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
         if (vm_region_recurse_64(mach_task_self(), &r, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS || r >= ch) break;
-        if (r > a) { if (n >= max_segs) return -1; segs[n++] = (mig_seg){a, r < ch ? r : ch, 0}; }
+        if (r > a) { if (n >= max_segs) { *why = 0; return -1; } segs[n++] = (mig_seg){a, r < ch ? r : ch, MIG_NONE}; }
         uint64_t lo = r > a ? r : a, hi = r + sz < ch ? r + sz : ch;
         a = r + sz;
         if (hi <= lo) continue;
-        // 绝不碰代码页、只读段、写跟踪页（当前 PROT_READ）或共享别名（vm_remap）
-        if ((info.protection & VM_PROT_EXECUTE) || (info.max_protection & VM_PROT_EXECUTE)) return -1;
-        if ((info.max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) return -1;
+        // 绝不碰代码页或真正共享别名（vm_remap / SM_TRUESHARED）
+        if ((info.protection & VM_PROT_EXECUTE) || (info.max_protection & VM_PROT_EXECUTE)) { *why = 1; return -1; }
         if (info.protection == VM_PROT_NONE) {
-            if (n >= max_segs) return -1;
-            segs[n++] = (mig_seg){lo, hi, 0};
+            if (n >= max_segs) { *why = 0; return -1; }
+            segs[n++] = (mig_seg){lo, hi, MIG_NONE};
             continue;
         }
-        if (info.protection != (VM_PROT_READ | VM_PROT_WRITE)) return -1;
-        // Darwin submap 的 ref_count 对私有匿名段常 >1（影子/子映射计数），只按 share_mode 排除真正的共享别名
-        if (info.share_mode == SM_TRUESHARED || info.share_mode == SM_SHARED_ALIASED) return -1;
-        if (want_file) {
-            if (!info.external_pager) return -1;
-        } else {
-            if (info.external_pager || info.share_mode == SM_SHARED) return -1;
+        if (info.share_mode == SM_TRUESHARED || info.share_mode == SM_SHARED_ALIASED) { *why = 4; return -1; }
+        // 已在目标后备里的子段（例如文件块里原本就匿名的段、或匿名块里已在文件的段）：原地保留不搬，不再整块拒迁
+        if (want_file && !info.external_pager) {
+            if (n >= max_segs) { *why = 0; return -1; }
+            segs[n++] = (mig_seg){lo, hi, MIG_KEEP};
+            continue;
         }
-        if (n >= max_segs) return -1;
-        segs[n++] = (mig_seg){lo, hi, 1};
+        if (!want_file && info.external_pager) {
+            if (n >= max_segs) { *why = 0; return -1; }
+            segs[n++] = (mig_seg){lo, hi, MIG_KEEP};
+            continue;
+        }
+        if (!want_file && info.share_mode == SM_SHARED) { *why = 4; return -1; }
+        int op = MIG_NONE;
+        if (info.protection == (VM_PROT_READ | VM_PROT_WRITE)) {
+            if ((info.max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) { *why = 2; return -1; }
+            op = MIG_RW;
+        } else if (info.protection == VM_PROT_READ && !(info.max_protection & VM_PROT_WRITE)) {
+            op = MIG_RO;   // 游戏设成只读（非写跟踪页）：安全迁移并保留只读属性
+        } else {
+            *why = 3; return -1;   // 例如写跟踪临时 PROT_READ（max_protection 含写）：不碰
+        }
+        if (n >= max_segs) { *why = 0; return -1; }
+        segs[n++] = (mig_seg){lo, hi, op};
         *total_rw += hi - lo;
     }
     return n;
 }
 static void mig_restore_rw(const mig_seg *segs, int n) {
-    for (int k = 0; k < n; k++) if (segs[k].rw) mprotect((void *)(uintptr_t)segs[k].lo, (size_t)(segs[k].hi - segs[k].lo), PROT_READ | PROT_WRITE);
+    for (int k = 0; k < n; k++) if (segs[k].op == MIG_RW) mprotect((void *)(uintptr_t)segs[k].lo, (size_t)(segs[k].hi - segs[k].lo), PROT_READ | PROT_WRITE);
 }
 static int pwrite_all(int fd, const void *buf, size_t len, off_t off) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -1156,24 +1184,26 @@ int s2a_guest_demote_chunk(uint64_t i) {
     if (gc_get(i) != GC_ANON || (g_gpin && __atomic_load_n(&g_gpin[i], __ATOMIC_ACQUIRE)) || nvn_be_pool_host_overlap(cl, ch) > 0) {
         pthread_mutex_unlock(&g_mig_mu); return 0;
     }
-    mig_seg segs[64]; uint64_t total_rw = 0;
-    int nseg = mig_collect_segs(cl, ch, 0, segs, 64, &total_rw);
-    if (nseg < 0) { g_demote_skip_n++; pthread_mutex_unlock(&g_mig_mu); return 0; }
+    mig_seg *segs = malloc(MIG_MAX_SEGS * sizeof *segs);
+    if (!segs) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+    uint64_t total_rw = 0; int why = 5;
+    int nseg = mig_collect_segs(cl, ch, 0, segs, MIG_MAX_SEGS, &total_rw, &why);
+    if (nseg < 0) { free(segs); g_demote_skip_n++; if (why >= 0 && why < 6) g_demote_skip_why[why]++; pthread_mutex_unlock(&g_mig_mu); return 0; }
     size_t pg = (size_t)getpagesize(); g_mig_pg = pg;
     unsigned char *vec = total_rw ? malloc((size_t)(GCHUNK / pg + 1)) : NULL;
-    if (total_rw && !vec) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+    if (total_rw && !vec) { free(segs); pthread_mutex_unlock(&g_mig_mu); return 0; }
     atomic_store_explicit(&g_mig_lo, cl, memory_order_relaxed);
     atomic_store_explicit(&g_mig_hi, ch, memory_order_relaxed);
     atomic_store_explicit(&g_mig_abort, 0, memory_order_relaxed);
     atomic_store_explicit(&g_mig_state, 1, memory_order_release);
     int failed = 0;
     for (int k = 0; k < nseg && !failed; k++) {
-        if (!segs[k].rw) continue;
+        if (segs[k].op != MIG_RW) continue;
         if (mprotect((void *)(uintptr_t)segs[k].lo, (size_t)(segs[k].hi - segs[k].lo), PROT_READ)) { failed = 1; break; }
     }
     // 只写回存在/已换出页（跳过从未碰过的全零页，避免多写闪存）
     for (int k = 0; k < nseg && !failed && !atomic_load_explicit(&g_mig_abort, memory_order_acquire); k++) {
-        if (!segs[k].rw) continue;
+        if (segs[k].op != MIG_RW && segs[k].op != MIG_RO) continue;
         size_t len = (size_t)(segs[k].hi - segs[k].lo), np = (len + pg - 1) / pg;
         if (mincore((void *)(uintptr_t)segs[k].lo, len, (char *)vec)) { failed = 1; break; }
         size_t p = 0;
@@ -1198,8 +1228,10 @@ int s2a_guest_demote_chunk(uint64_t i) {
         int map_bad = 0;
         for (int k = 0; k < nseg && !map_bad; k++) {
             uint64_t lo = segs[k].lo, hi = segs[k].hi;
-            if (segs[k].rw) {
-                if (mmap((void *)(uintptr_t)lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, g_gfd, (off_t)(lo - g_base)) != (void *)(uintptr_t)lo) map_bad = 1;
+            if (segs[k].op == MIG_KEEP) continue;
+            if (segs[k].op == MIG_RW || segs[k].op == MIG_RO) {
+                int mp = segs[k].op == MIG_RW ? (PROT_READ | PROT_WRITE) : PROT_READ;
+                if (mmap((void *)(uintptr_t)lo, (size_t)(hi - lo), mp, MAP_FIXED | MAP_SHARED, g_gfd, (off_t)(lo - g_base)) != (void *)(uintptr_t)lo) map_bad = 1;
                 else madvise((void *)(uintptr_t)lo, (size_t)(hi - lo), MADV_DONTNEED);
             } else {
                 map_bad += map_file_none(lo, hi);
@@ -1220,6 +1252,7 @@ int s2a_guest_demote_chunk(uint64_t i) {
     } else {
         atomic_store_explicit(&g_mig_state, 0, memory_order_release);
     }
+    free(segs);
     pthread_mutex_unlock(&g_mig_mu);
     return ok;
 }
@@ -1231,30 +1264,32 @@ static int vawin_promote_chunk(uint64_t i) {
     if (ch <= cl || nvn_be_pool_host_overlap(cl, ch) > 0) return 0;
     pthread_mutex_lock(&g_mig_mu);
     if (gc_get(i) != GC_FILE || nvn_be_pool_host_overlap(cl, ch) > 0) { pthread_mutex_unlock(&g_mig_mu); return 0; }
-    mig_seg segs[64]; uint64_t total_rw = 0;
-    int nseg = mig_collect_segs(cl, ch, 1, segs, 64, &total_rw);
-    if (nseg < 0) { g_promote_skip_n++; pthread_mutex_unlock(&g_mig_mu); return 0; }
+    mig_seg *segs = malloc(MIG_MAX_SEGS * sizeof *segs);
+    if (!segs) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+    uint64_t total_rw = 0; int why = 5;
+    int nseg = mig_collect_segs(cl, ch, 1, segs, MIG_MAX_SEGS, &total_rw, &why);
+    if (nseg < 0) { free(segs); g_promote_skip_n++; pthread_mutex_unlock(&g_mig_mu); return 0; }
     size_t pg = (size_t)getpagesize(); g_mig_pg = pg;
     uint8_t *stage = NULL;
     if (total_rw) {
         stage = mmap(NULL, (size_t)total_rw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (stage == MAP_FAILED) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+        if (stage == MAP_FAILED) { free(segs); pthread_mutex_unlock(&g_mig_mu); return 0; }
     }
     unsigned char *vec = total_rw ? malloc((size_t)(GCHUNK / pg + 1)) : NULL;
-    if (total_rw && !vec) { if (stage) munmap(stage, (size_t)total_rw); pthread_mutex_unlock(&g_mig_mu); return 0; }
+    if (total_rw && !vec) { if (stage) munmap(stage, (size_t)total_rw); free(segs); pthread_mutex_unlock(&g_mig_mu); return 0; }
     atomic_store_explicit(&g_mig_lo, cl, memory_order_relaxed);
     atomic_store_explicit(&g_mig_hi, ch, memory_order_relaxed);
     atomic_store_explicit(&g_mig_abort, 0, memory_order_relaxed);
     atomic_store_explicit(&g_mig_state, 1, memory_order_release);
     int failed = 0;
     for (int k = 0; k < nseg && !failed; k++) {
-        if (!segs[k].rw) continue;
+        if (segs[k].op != MIG_RW) continue;
         if (mprotect((void *)(uintptr_t)segs[k].lo, (size_t)(segs[k].hi - segs[k].lo), PROT_READ)) { failed = 1; break; }
     }
     // 只拷贝在内存或文件已落块的页，稀疏空洞不碰（避免在 staging 里额外占物理页）
     uint64_t soff = 0;
     for (int k = 0; k < nseg && !failed && !atomic_load_explicit(&g_mig_abort, memory_order_acquire); k++) {
-        if (!segs[k].rw) continue;
+        if (segs[k].op != MIG_RW && segs[k].op != MIG_RO) continue;
         size_t len = (size_t)(segs[k].hi - segs[k].lo), np = (len + pg - 1) / pg;
         if (mincore((void *)(uintptr_t)segs[k].lo, len, (char *)vec)) memset(vec, MINCORE_INCORE, np);
         for (size_t p = 0; p < np; p++) vec[p] &= MINCORE_INCORE;
@@ -1294,11 +1329,14 @@ static int vawin_promote_chunk(uint64_t i) {
         int map_bad = 0; uint64_t roff = 0;
         for (int k = 0; k < nseg && !map_bad; k++) {
             uint64_t lo = segs[k].lo, hi = segs[k].hi, len = hi - lo;
-            if (segs[k].rw) {
+            if (segs[k].op == MIG_KEEP) continue;
+            if (segs[k].op == MIG_RW || segs[k].op == MIG_RO) {
                 vm_address_t dst = (vm_address_t)lo; vm_prot_t cur, max;
                 if (vm_remap(mach_task_self(), &dst, (vm_size_t)len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                              mach_task_self(), (vm_address_t)(stage + roff), FALSE, &cur, &max, VM_INHERIT_DEFAULT) != KERN_SUCCESS || dst != (vm_address_t)lo)
                     map_bad = 1;
+                else if (segs[k].op == MIG_RO)
+                    mprotect((void *)(uintptr_t)lo, (size_t)len, PROT_READ);
                 roff += len;
             } else {
                 map_bad += reserve_hole(lo, hi) != 0;
@@ -1318,6 +1356,7 @@ static int vawin_promote_chunk(uint64_t i) {
         fpunchhole_t ph; memset(&ph, 0, sizeof ph); ph.fp_offset = (off_t)(cl - g_base); ph.fp_length = (off_t)(ch - cl);
         fcntl(g_gfd, F_PUNCHHOLE, &ph);
     }
+    free(segs);
     pthread_mutex_unlock(&g_mig_mu);
     return ok;
 }
@@ -1402,6 +1441,15 @@ static int zero_file_piece(uint64_t lo, uint64_t hi) {
 // [a, a + n) 在文件后备的窗口里、且至少有一段落在文件块（挖区外）：逐块处理——文件块的段打洞并按原偏移重新映射成不可访问（还文件块，再读是 0），
 //   匿名 / 未定 / 挖区的段换匿名占位（同调用方的做法），返回 1；整段都不在文件块 / 不在窗口 / 没开文件后备返回 0（调用方照旧换匿名占位）。
 //   文件块的段不交给调用方用匿名盖：那样块会悄悄变成匿名而状态表仍记文件
+static int chunk_all_none(uint64_t cl, uint64_t ch) {
+    for (vm_address_t a = (vm_address_t)cl; a < ch; ) {
+        vm_address_t r = a; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &r, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || r >= ch) break;
+        if (bi.protection != VM_PROT_NONE) return 0;
+        a = r + sz;
+    }
+    return 1;
+}
 int s2a_guest_zero(uint64_t a, uint64_t n) {
     if (g_gfd < 0 || !g_gchunk || a < g_base || a + n > g_base + g_size || !n) return 0;
     uint64_t i0 = (a - g_base) / GCHUNK, i1 = (a + n - 1 - g_base) / GCHUNK, i; int any = 0, any_reclaim = 0;
@@ -1410,8 +1458,8 @@ int s2a_guest_zero(uint64_t a, uint64_t n) {
         uint64_t cl, ch; gchunk_span(i, &cl, &ch); uint64_t lo = cl > a ? cl : a, hi = ch < a + n ? ch : a + n;
         if (st == GC_FILE) {
             if (!carve_live(i) || !(g_anon_hi > g_anon_lo && lo >= g_anon_lo && hi <= g_anon_hi)) any = 1;   // 整段在挖区里的不算（改走文件的挖区块算）
-        } else if (!g_gwhole && st == GC_ANON && lo == cl && hi == ch) {
-            any_reclaim = 1;   // 整块匿名释放：退回未定并归还匿名预算额度
+        } else if (!g_gwhole && st == GC_ANON) {
+            any_reclaim = 1;   // 匿名块释放（含分段释放的最后一块）：放回后检查整块是否已全 PROT_NONE 并回收额度
         }
     }
     if (!any && !any_reclaim) return 0;
@@ -1428,7 +1476,7 @@ int s2a_guest_zero(uint64_t a, uint64_t n) {
         uint64_t cl, ch; gchunk_span(i, &cl, &ch); uint64_t lo = cl > a ? cl : a, hi = ch < a + n ? ch : a + n;
         if (g_gchunk[i] != GC_FILE) {
             err = reserve_hole(lo, hi);
-            if (!err && !g_gwhole && g_gchunk[i] == GC_ANON && lo == cl && hi == ch) {
+            if (!err && !g_gwhole && g_gchunk[i] == GC_ANON && ((lo == cl && hi == ch) || chunk_all_none(cl, ch))) {
                 uint64_t sz = ch - cl; g_anon_used = g_anon_used >= sz ? g_anon_used - sz : 0;
                 int in_c = carve_live(i) && g_anon_hi > g_anon_lo && cl >= g_anon_lo && ch <= g_anon_hi;
                 gc_set(i, in_c ? GC_CARVE : GC_UNDEC);
@@ -1633,16 +1681,18 @@ void s2a_guest_backing_log(void) {
     budget_adapt_now(4 * GCHUNK);
     flip_update();   // 心跳也判一次：余量回升时恢复按匿名
     uint64_t sum[4]; s2a_guest_backing_sum(sum);
-    LOG("[客体后备] %s：匿名块 %llu MB（已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms；释放回收 %llu / 冷降级 %llu（跳过 %llu）/ 热提升 %llu（跳过 %llu）块", g_gwhole ? "整段进文件" : "溢出模式",
+    LOG("[客体后备] %s：匿名块 %llu MB（已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms；释放回收 %llu / 冷降级 %llu（跳过 %llu [%llu/%llu/%llu/%llu/%llu/%llu]）/ 热提升 %llu（跳过 %llu）块", g_gwhole ? "整段进文件" : "溢出模式",
         (unsigned long long)(sum[GC_ANON] >> 20), (unsigned long long)(g_anon_used >> 20), (unsigned long long)(g_anon_budget >> 20),
         (unsigned long long)(sum[GC_FILE] >> 20), (unsigned long long)(sum[GC_CARVE] >> 20), (unsigned long long)(sum[GC_UNDEC] >> 20), g_hmin == UINT64_MAX ? -1ll : (long long)(g_hmin >> 20),
         (unsigned long long)g_flip_calls, g_flip_ns / 1e6, g_flip_ns_max / 1e6,
         (unsigned long long)g_reclaim_n, (unsigned long long)g_demote_n, (unsigned long long)g_demote_skip_n,
+        (unsigned long long)g_demote_skip_why[0], (unsigned long long)g_demote_skip_why[1], (unsigned long long)g_demote_skip_why[2],
+        (unsigned long long)g_demote_skip_why[3], (unsigned long long)g_demote_skip_why[4], (unsigned long long)g_demote_skip_why[5],
         (unsigned long long)g_promote_n, (unsigned long long)g_promote_skip_n);
     s2a_guest_heat_log();
-    // 若匿名已超/顶满预算，心跳最多主动降级 4 个冷匿名块（128 MB），既为后续新块腾出匿名额度，也在突发高占用时主动压回物理实占
-    if (!g_gwhole && g_anon_used >= g_anon_budget) {
-        for (int k = 0; k < 4; k++) if (!demote_one_cold_cand()) break;
+    // 若匿名已超/顶满预算或实时余量吃紧，心跳最多主动降级 8 个冷匿名块（256 MB），腾出匿名额度并压回物理实占
+    if (!g_gwhole && (g_anon_used >= g_anon_budget || atomic_load(&g_flip_on))) {
+        for (int k = 0; k < 8; k++) if (!demote_one_cold_cand()) break;
     }
     { static uint64_t lp; static int have, logged; uint64_t r = 0, w = 0, p = 0; int ok = !s2a_disk_io(&r, &w, &p);
       uint64_t dp = ok && have && p >= lp ? p - lp : 0; if (ok) { lp = p; have = 1; }
@@ -1689,7 +1739,8 @@ int s2a_window_session_reset(void) {
                 info.protection, info.max_protection, info.user_tag, info.share_mode, depth);
         a = r + sz;
     }
-    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); if (g_gpin) memset(g_gpin, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; g_reclaim_n = g_demote_n = g_promote_n = g_demote_skip_n = g_promote_skip_n = 0; pthread_mutex_unlock(&g_gchunk_mu);
+    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); if (g_gpin) memset(g_gpin, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; g_reclaim_n = g_demote_n = g_promote_n = g_demote_skip_n = g_promote_skip_n = 0; memset(g_demote_skip_why, 0, sizeof g_demote_skip_why); if (!g_budget_explicit && g_boot_budget) g_anon_budget = g_boot_budget; pthread_mutex_unlock(&g_gchunk_mu);
+        g_hmin = UINT64_MAX; g_host_peak = 0; g_bbeats = 0;
         pthread_mutex_lock(&g_cold_mu); g_cold_cand_n = 0; pthread_mutex_unlock(&g_cold_mu);
         LOG("重建客体窗口：文件后备溢出模式块状态清回未定、匿名累计清零（预算 %llu MB）", (unsigned long long)(g_anon_budget >> 20)); }
     LOG("%s重建客体窗口：逐段盖完；签名代码页 %d 段 %llu KB 原样留着给新局复用，盖不掉 %d 段", bad ? "【红】" : "", kept, (unsigned long long)(kept_b >> 10), bad);
