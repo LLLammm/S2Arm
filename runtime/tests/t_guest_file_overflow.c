@@ -50,6 +50,10 @@ static uint64_t g_alias_lo, g_alias_hi;
 uint64_t nvn_be_pool_host_overlap(uint64_t lo, uint64_t hi) { uint64_t a = lo > g_alias_lo ? lo : g_alias_lo, c = hi < g_alias_hi ? hi : g_alias_hi; return c > a ? c - a : 0; }
 uint64_t s2a_guest_overflow_budget_ios(const char *e, uint64_t room, uint64_t margin, int died, int *src, uint64_t *pb, uint64_t *ph);
 uint64_t s2a_guest_phys_cap(uint64_t phys, uint64_t host, uint64_t reserve);
+uint64_t s2a_guest_budget_adapt(uint64_t cur, uint64_t used, uint64_t avail, uint64_t cap,
+                                uint64_t grow_floor, uint64_t shrink_floor, uint64_t max_grow, uint64_t step);
+int s2a_guest_demote_chunk(uint64_t i);
+void s2a_guest_promote_range(uint64_t a, uint64_t n);
 int s2a_guest_budget_rec_read(uint64_t *b, uint64_t *hmin); void s2a_guest_budget_note(uint64_t avail);
 void s2a_guest_commit(uint64_t a, uint64_t n); void s2a_guest_file_carve(uint64_t a, uint64_t n); int s2a_window_session_reset(void); void s2a_guest_backing_log(void); void s2a_guest_backing_sum(uint64_t sum[4]); void s2a_window_trim(uint64_t size);
 static long long fp(void) { task_vm_info_data_t i; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &c); return (long long)i.phys_footprint; }
@@ -324,6 +328,43 @@ int main(void) {
             }
             unlink(rp); rmdir(d); unsetenv("S2A_GUEST_MEM_PEAK");
         }
+    }
+    {   // ⑰ 释放即回收匿名额度（整块 s2a_guest_zero 把 GC_ANON 退回 GC_UNDEC 并扣回 g_anon_used）；
+        //   ⑱ 局内动态预算调整纯函数；⑲ 冷匿名块降级到文件；⑳ 建零拷贝 GPU 缓冲前把热文件块升回匿名并钉住
+        // ⑱ 纯函数
+        CHECK(s2a_guest_budget_adapt(3584 * MB, 3584 * MB, 2800 * MB, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 3712 * MB,
+              "⑱ 余量充裕（2800 >= 1536）且预算吃紧：上调 128 MB → 3712 MB");
+        CHECK(s2a_guest_budget_adapt(3584 * MB, 3584 * MB, 900 * MB, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 3552 * MB,
+              "⑱ 突发高占用（余量 900 < 1024）：下调一步 → 3552 MB");
+        CHECK(s2a_guest_budget_adapt(3584 * MB, 3584 * MB, 1300 * MB, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 3584 * MB,
+              "⑱ 回差带内（1024..1536）：保持 3584 MB 不抖动");
+        CHECK(s2a_guest_budget_adapt(3584 * MB, 3584 * MB, 0, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 3584 * MB,
+              "⑱ 余量未知（0）：保持不变");
+        CHECK(s2a_guest_budget_adapt(5984 * MB, 5984 * MB, 2800 * MB, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 6000 * MB,
+              "⑱ 上调不超过 cap（6000 MB）");
+        // ⑰ 释放回收：重置后预算 64 MB（2 块），先放开 A、B（满 64 MB），整块还掉 A 后再放开 C 应仍分到匿名
+        s2a_window_session_reset();
+        int a0 = open_write(A, 32 * MB, 0x12), b0 = open_write(B, 32 * MB, 0x34);
+        int zA = s2a_guest_zero(A, 32 * MB);
+        int c0 = open_write(C, 32 * MB, 0x56);
+        CHECK(a0 == 0 && b0 == 0 && zA == 1 && c0 == 0 && s2a_guest_in_file(C, 16384) == 0,
+              "⑰ 整块还掉匿名块 A 后归还额度：C 分到匿名（zA=%d、in_file(C)=%d、文件字节 %d）", zA, s2a_guest_in_file(C, 16384), file_byte(C));
+        // ⑲ 降级：此刻 B、C 占满 64 MB 匿名，D 溢进文件；把 B 降级成文件，内容保留、写入文件、释放 32 MB 匿名额度；有 GPU 别名时拒绝降级
+        int d0 = open_write(D, 32 * MB, 0x78);
+        CHECK(d0 == 1 && s2a_guest_in_file(D, 16384) == 1, "⑲ 满预算后 D 溢进文件");
+        g_alias_lo = B + 4096; g_alias_hi = B + 8192;
+        CHECK(s2a_guest_demote_chunk((B - b) / GCH) == 0 && s2a_guest_in_file(B, 16384) == 0, "⑲ 被 GPU 缓冲指着时拒绝降级");
+        g_alias_lo = g_alias_hi = 0;
+        int dem = s2a_guest_demote_chunk((B - b) / GCH);
+        CHECK(dem == 1 && s2a_guest_in_file(B, 32 * MB) == 1 && ((uint8_t *)(uintptr_t)B)[0] == 0x34 && file_byte(B) == 0x34,
+              "⑲ 冷匿名块 B 降级到文件：dem=%d、in_file=%d、首字节 %#x、文件字节 %#x（期望 1 / 1 / 0x34 / 0x34）",
+              dem, s2a_guest_in_file(B, 32 * MB), ((uint8_t *)(uintptr_t)B)[0], file_byte(B));
+        // ⑳ 提升：刚才降级 B 腾出了 32 MB 匿名额度，调用 s2a_guest_promote_range(D, 32 MB) 应把 D 从文件无损升回匿名、文件打洞且钉住（不可再降级）
+        s2a_guest_promote_range(D, 32 * MB);
+        CHECK(s2a_guest_in_file(D, 16384) == 0 && ((uint8_t *)(uintptr_t)D)[0] == 0x78 && ((uint8_t *)(uintptr_t)D)[32 * MB - 4096] == 0x78 && file_byte(D) == 0,
+              "⑳ 建 GPU 缓冲前把文件块 D 升回匿名：in_file=%d、首尾字节 %#x/%#x、文件打洞 %d（期望 0 / 0x78 / 0x78 / 0）",
+              s2a_guest_in_file(D, 16384), ((uint8_t *)(uintptr_t)D)[0], ((uint8_t *)(uintptr_t)D)[32 * MB - 4096], file_byte(D));
+        CHECK(s2a_guest_demote_chunk((D - b) / GCH) == 0, "⑳ 已钉住的 GPU 块 D 不可再被降级");
     }
     {   // ⑬ 窗口收尾只缩窗口、块表不缩（11-16 真机：心跳合计成了 2^64 附近）：收尾后各状态合计必须正好等于收尾后的窗口大小
         uint64_t b0, z0; s2a_window_get(&b0, &z0); uint64_t keep = (z0 / 2) & ~(uint64_t)(GCH - 1) ;

@@ -431,6 +431,7 @@ static void crash_where_note(uint64_t pc, uint64_t lr) {
     if (fd >= 0) { (void)!write(fd, w, strlen(w)); close(fd); }
 }
 __attribute__((weak)) void s2a_guest_run_mark_crash(void) {}   // runtime/src/vawin.c 强定义：「在跑」标记改写成 crash（闪退不算死于内存，#909）
+__attribute__((weak)) int s2a_vawin_mig_fault(uint64_t addr, int is_write) { (void)addr; (void)is_write; return 0; }   // runtime/src/vawin.c 强定义：块冷热迁移两阶段缺页保护
 static void crash_reraise(int sig) {
     s2a_guest_run_mark_crash();
     if (g_crash_quiet) _exit(128 + sig);   // 辅助运行 / 静默起局：现场已写进日志，不按信号死（不弹系统「意外退出」框）
@@ -593,6 +594,7 @@ static void on_crash(int sig, siginfo_t *si, void *ctx) {
           if (ec == 0x26 && (gate || module_of((void *)pc0)) && (er_snap(ctx, &sb), s2a_emul_sp_unaligned(ctx))) { er_note(6, ctx, &sb, pc0, (uint64_t)si->si_addr); atomic_fetch_add_explicit(&g_sp_unaligned, 1, memory_order_relaxed); return; } }
         if (ec == 0x24 || ec == 0x25) {
             int w = (int)(esr >> 6 & 1); uint64_t pc = ((ucontext_t *)ctx)->uc_mcontext->__ss.__pc;
+            if (s2a_vawin_mig_fault((uint64_t)si->si_addr, w)) return;   // 客体块冷热迁移两阶段缺页保护（vawin.c）
             if (ww_fault(ctx, (uint64_t)si->si_addr, w)) return;   // 写监视（S2A_WRITE_WATCH，诊断）：记下写的人后放开重执行
             { uint64_t bp = atomic_load(&g_esb_page), fa0 = (uint64_t)si->si_addr;   // 拦写模拟自测页（见 s2a_emul_store_bench）
               if (bp && w && (fa0 & ~0x3FFFull) == bp) { uint8_t *wa = s2a_alias_page_rw(bp); er_regs b; er_snap(ctx, &b); if (wa && s2a_emul_store(ctx, fa0, wa + (fa0 & 0x3FFF), NULL, NULL, NULL)) { er_note(7, ctx, &b, pc, fa0); return; } } }

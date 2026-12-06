@@ -118,8 +118,10 @@ static id<MTLDevice> g_dev;
 // 零拷贝缓冲一律从这里建（#1827）：Metal 的 currentAllocatedSize 把每个零拷贝缓冲按全长记一遍，同一段内存包几次记几次（11-20 本机：包 64 MB +64 MB、
 //   再包它的前半 +32 MB）。大池按块现包、加长时新旧块重叠、替下的旧块延后放，同一份游戏内存被成倍记进「GPU 已分配」；而这些缓冲的存储就是游戏内存 / 我们 mmap 的宿主内存，
 //   已在进程实占里。活着的零拷贝缓冲按建时的 allocatedSize 记进 g_nocopy_bytes，缓冲真正放掉时（Metal 调 deallocator）减回；浮层读数 = 设备总量 − 这一项（s2a_gpu_alloc_bytes）
+__attribute__((weak)) void s2a_guest_promote_range(uint64_t a, uint64_t n) { (void)a; (void)n; }   // runtime/src/vawin.c：建零拷贝 GPU 缓冲前把文件块升回匿名并钉住
 static _Atomic uint64_t g_nocopy_bytes;
 static id<MTLBuffer> nocopy_buf(void *p, NSUInteger n, void (^dealloc)(void *, NSUInteger)) {
+    if (p && n) s2a_guest_promote_range((uint64_t)(uintptr_t)p, (uint64_t)n);
     __block uint64_t sz = 0;
     id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p length:n options:MTLResourceStorageModeShared
                                           deallocator:^(void *q, NSUInteger l) { atomic_fetch_sub(&g_nocopy_bytes, sz); if (dealloc) dealloc(q, l); }];
