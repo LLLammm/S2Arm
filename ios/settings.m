@@ -68,7 +68,7 @@ void s2a_ios_apply_overlay_settings(NSUserDefaults *defaults) {
 // 画面类、会因游戏而异的键：分辨率 / 抗锯齿 / 缩放滤镜 / 帧率上限 / 宽屏 / 60 帧（含手动开）/ 主机模式 / 社区补丁，
 //   以及撑不住就问玩家的「问过」与「本款原生 60 帧」记号——原先全在 App 级，一款游戏自动退回 16:9、关 60 帧会串到所有游戏
 NSArray *s2a_ios_per_game_keys(void) {
-    return @[@"S2AResolutionScale", @"S2AAntiAliasing", @"S2AScalingFilter", @"S2AFrameRateLimit", @"S2AWidescreen", @"S2AFps60",
+    return @[@"S2AResolutionScale", @"S2AOutputResolution", @"S2AAntiAliasing", @"S2AScalingFilter", @"S2AFrameRateLimit", @"S2AWidescreen", @"S2AFps60",
              @"S2AFps60Manual", @"S2ADockedMode", @"S2ACommunityPatches", @"S2AWidescreenAsked", @"S2AFps60Asked", @"S2AFpsNative60", @"S2AFpsPick", S2AGameLanguageKey, @"S2AFrameInterp", @"S2AGameVolume",
              @"S2AAudioDevice", @"S2AAudioVsSpeakers", @"S2AAudioVsHeadphones",   // 输出设备类型 + 两个虚拟环绕开关（#189 后续，5.1 虚拟环绕第二片，按游戏存）
              @"S2AKeyboardMap",   // 外接键盘键位（ios/keyboard_settings.m，#1869）：按款存，同 Mac 启动器每款一份 input.json
@@ -326,12 +326,14 @@ NSArray<NSDictionary *> *s2a_ios_graphics_options(void) {
     return @[
         @{@"key": @"S2AResolutionScale", @"title": S2AL(@"gfx.resolution"), @"initial": @"1",
           @"values": @[@"0.5", @"0.75", @"1", @"1.5", @"2"], @"labels": @[@"0.5×", @"0.75×", @"1×", @"1.5×", @"2×"]},
+        @{@"key": @"S2AOutputResolution", @"title": S2AL(@"gfx.outputRes"), @"initial": @"auto",
+          @"values": @[@"auto", @"720p", @"900p", @"1080p", @"1440p"], @"labels": @[S2AL(@"gfx.outputRes.auto"), @"720p", @"900p", @"1080p", @"1440p"]},
         @{@"key": @"S2AAntiAliasing", @"title": S2AL(@"gfx.antiAliasing"), @"initial": @"None",
           @"values": @[@"None", @"SmaaMedium", @"SmaaHigh"], @"labels": @[S2AL(@"gfx.antiAliasing.off"), S2AL(@"gfx.antiAliasing.medium"), S2AL(@"gfx.antiAliasing.high")]},
         @{@"key": @"S2AScalingFilter", @"title": S2AL(@"gfx.filter"), @"initial": @"Bilinear",
           @"values": @[@"Bilinear", @"Nearest", @"MetalFX", @"Fsr"], @"labels": @[S2AL(@"gfx.filter.bilinear"), S2AL(@"gfx.filter.nearest"), S2AL(@"gfx.filter.metalfx"), S2AL(@"gfx.filter.fsr")]},   // Fsr：AMD FSR 1，只直连上屏认，通用模式按双线性
         @{@"key": @"S2AFrameRateLimit", @"title": S2AL(@"gfx.fpsLimit"), @"initial": @"0",
-          @"values": @[@"30", @"60", @"120", @"0"], @"labels": @[@"30", @"60", @"120", S2AL(@"gfx.fpsLimit.none")]}
+          @"values": @[@"30", @"40", @"45", @"60", @"90", @"120", @"0"], @"labels": @[@"30", @"40", @"45", @"60", @"90", @"120", S2AL(@"gfx.fpsLimit.none")]}
     ];
 }
 
@@ -404,9 +406,10 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
         __unsafe_unretained NSArray<NSString *> *values;
     } options[] = {
         {@"S2AResolutionScale", "S2A_RES_SCALE", @"1", @[@"0.5", @"0.75", @"1", @"1.5", @"2"]},
+        {@"S2AOutputResolution", "S2A_OUTPUT_RES", @"auto", @[@"auto", @"720p", @"900p", @"1080p", @"1440p"]},
         {@"S2AAntiAliasing", "S2A_ANTI_ALIASING", @"None", @[@"None", @"SmaaMedium", @"SmaaHigh"]},   // 不带 FXAA（10-30：NVIDIA FXAA 3.11 没有授权条款）；存过的 Fxaa 按无效值清除
         {@"S2AScalingFilter", "S2A_SCALING_FILTER", @"Bilinear", @[@"Bilinear", @"Nearest", @"MetalFX", @"Fsr"]},   // 画质提升：标准 / 2D 游戏专用 / 锐利放大（MetalFX 空间放大，graphics/nvn/gfx/nvn/nvn_present_fx.inc）/ FSR（AMD FSR 1，nvn_present_fsr.inc）
-        {@"S2AFrameRateLimit", "S2A_FPS", @"0", @[@"30", @"60", @"120", @"0"]},
+        {@"S2AFrameRateLimit", "S2A_FPS", @"0", @[@"30", @"40", @"45", @"60", @"90", @"120", @"0"]},
     };
 
     for (size_t i = 0; i < sizeof options / sizeof options[0]; i++) {

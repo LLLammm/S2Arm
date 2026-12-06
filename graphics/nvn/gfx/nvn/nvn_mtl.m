@@ -76,6 +76,9 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_vbuf_read.h"   // the vertex streams a vertex shader fetches (bind_vbufs)
 #include "../../host/dm.h"
 #include "../../../../runtime/include/s2a_lowva.h"   // #357: unreferenced shared textures give memory back to the low-region ledger (alias_orph_evict)
+#include "nvn_sh_policy.h"   // D-92BW 演进：iOS 大地址设备按低区空洞余量默认保留预热着色器库
+#include "nvn_fx_policy.h"   // MetalFX 时域 / 空间模式决策
+#include "nvn_outres.h"      // S2A_OUTPUT_RES 指定输出分辨率解析与倍率换算
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 #include <mach-o/dyld.h>
@@ -13885,12 +13888,35 @@ static int sh_release(NvShader *o) {
 //   要在提交线程上 shader_build 补回，补回里 newFunctionWithName:constantValues: 是同步特化编译（11-25 一款动作冒险游戏：缓存热时预热 28 s 就做完、
 //   2 万多个着色器放掉，进游戏补回 925 次共 8.8 s，入水那一帧补回 75 次 945 ms；不放时程序足迹只差约 0.1–0.2 GB）。DM_NVN_SH_RELEASE=1 / 0 强制放 / 不放
 static int g_sh_rel = -1;   // 单测置回 -1 重读
+static uint64_t g_sh_rel_hole;   // 诊断记下判定时的低区最大连续空洞
 static int sh_release_on(void) {
-    if (g_sh_rel < 0) { const char *e = getenv("DM_NVN_SH_RELEASE"); g_sh_rel = e && *e ? atoi(e) > 0 : TARGET_OS_IPHONE; }
+    if (g_sh_rel < 0) {
+        const char *e = getenv("DM_NVN_SH_RELEASE");
+        uint64_t largest = 0;
+#if TARGET_OS_IPHONE
+        if (!(e && *e)) {
+            const s2a_lowva_api *(*get)(void) = (const s2a_lowva_api *(*)(void))dlsym(RTLD_DEFAULT, "s2a_lowva");
+            const s2a_lowva_api *lv = get ? get() : NULL;
+            if (lv && lv->size >= sizeof(s2a_lowva_api) && lv->version == S2A_LOWVA_VERSION && lv->snapshot) {
+                uint64_t holes = 0;
+                lv->snapshot(&holes, &largest, NULL, NULL, NULL);
+            }
+        }
+#endif
+        g_sh_rel_hole = largest;
+        g_sh_rel = nvn_sh_release_decide(e, TARGET_OS_IPHONE, largest);
+    }
     return g_sh_rel;
 }
 static void sh_release_unused(void) {
-    if (!sh_release_on()) { MLOG("shader libraries after the prewarm: kept (released only on iOS by default; DM_NVN_SH_RELEASE=1 releases them here too)"); return; }
+    if (!sh_release_on()) {
+        if (TARGET_OS_IPHONE && g_sh_rel_hole >= ((uint64_t)NVN_SH_KEEP_HOLE_MB << 20))
+            MLOG("shader libraries after the prewarm: kept (iOS low-region largest hole %.0f MB >= %d MB; DM_NVN_SH_RELEASE=1 forces release)",
+                 g_sh_rel_hole / 1048576.0, NVN_SH_KEEP_HOLE_MB);
+        else
+            MLOG("shader libraries after the prewarm: kept (released only on low-VA iOS by default; DM_NVN_SH_RELEASE=1 releases them here too)");
+        return;
+    }
     os_unfair_lock_lock(&g_shader_lock); NSArray<NvShader *> *all = g_shcache.allValues; os_unfair_lock_unlock(&g_shader_lock);
     uint64_t live0 = atomic_load(&g_lp_hi_live), n = 0;
     @autoreleasepool {

@@ -32,16 +32,254 @@ static int tensor_standin_decide(const char *e) { return !(e && *e == '0'); }   
 static int tensor_standin_enabled(void) {
     if (g_tensor_standin_on < 0) { const char *e = getenv("DM_NVN_TENSOR_STANDIN");
         g_tensor_standin_on = tensor_standin_decide(e);
-        MLOG("张量核网络顶替：%s（DM_NVN_TENSOR_STANDIN %s）", g_tensor_standin_on ? "开，出口层用 MetalFX 空间放大写输出图" : "关（诊断）：出口层不顶替，输出图不写", e && *e ? e : "未设"); }
+        MLOG("张量核网络顶替：%s（DM_NVN_TENSOR_STANDIN %s）", g_tensor_standin_on ? "开，出口层优先用 MetalFX 时域放大写输出图（DM_NVN_TENSOR_TEMPORAL=0 回退空间）" : "关（诊断）：出口层不顶替，输出图不写", e && *e ? e : "未设"); }
     return g_tensor_standin_on;
 }
 static NvDlss *g_tensor_fx[4];
+// 时域超分（MTLFXTemporalScaler）配套资源：每槽一份，与 g_tensor_fx[slot] 一一对应
+@interface NvTensorTemp : NSObject {
+@public
+    id<MTLTexture> depthTex, motionTex, prevColor;
+    id<MTLTexture> luma[2], luma16[2];
+    id<MTLBuffer> mvBlocks, mvCoarse, mvSad, mvFlag, mvArgs;
+    id mvTab;
+    NSUInteger w, h, lastCW, lastCH;
+    int qw, qh, bw, bh, cw16, ch16, cbw, cbh;
+    int curIdx, hasPrev;
+}
+@end
+@implementation NvTensorTemp @end
+static NvTensorTemp *g_tensor_tp[4];
 static id<MTLTexture> g_tensor_sq_tex[4]; static unsigned g_tensor_sq_n;
-static uint64_t g_tensor_sq_runs, g_tensor_rect_runs;
+static uint64_t g_tensor_sq_runs, g_tensor_rect_runs, g_tensor_temporal_runs;
 static id<MTLTexture> g_tensor_out_tex[4]; static unsigned g_tensor_out_n;
 // 放大器的定尺寸输入图（tensor_fix_in）：每种（格式、输出尺寸）一张，尺寸 = 输出尺寸；记着上次的有效区域，变了才把区域外清零
 static struct { __strong id<MTLTexture> t; NSUInteger cw, ch; } g_tensor_fix[4]; static unsigned g_tensor_fix_n;
 static uint64_t g_tensor_fix_runs, g_tensor_fix_clears;
+
+static void tensor_tp_release(NvTensorTemp *tp) {
+    if (!tp) return;
+    id<MTLResource> rs[] = { tp->depthTex, tp->motionTex, tp->prevColor, tp->luma[0], tp->luma[1], tp->luma16[0], tp->luma16[1],
+                             tp->mvBlocks, tp->mvCoarse, tp->mvSad, tp->mvFlag, tp->mvArgs };
+    for (size_t i = 0; i < sizeof rs / sizeof *rs; i++) if (rs[i]) defer_obj_release(rs[i]);
+}
+
+// 时域超分 GPU 光流与常量深度核（两级金字塔 1/16 + 1/4 块匹配 + 切镜头判定 + 静止像素零矢量过滤）
+static const char k_tensor_mv_msl[] =
+"#include <metal_stdlib>\nusing namespace metal;\n"
+"kernel void const_depth(texture2d<float, access::write> d [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+"  if (p.x >= d.get_width() || p.y >= d.get_height()) return; d.write(float4(1.0f, 0, 0, 0), p); }\n"
+"kernel void mv_down(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], constant uint4& roi [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;\n"
+"  uint cw = roi.x, ch = roi.y; float s = 0;\n"
+"  for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) {\n"
+"    uint2 p = uint2(min(g.x * 4 + x, cw - 1), min(g.y * 4 + y, ch - 1));\n"
+"    float3 c = src.read(p).rgb; s += dot(c, float3(0.299f, 0.587f, 0.114f)); }\n"
+"  dst.write(float4(s / 16.0f, 0, 0, 0), g); }\n"
+"kernel void mv_down2(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return; float s = 0;\n"
+"  for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) s += src.read(min(uint2(g.x * 4 + x, g.y * 4 + y), uint2(src.get_width() - 1, src.get_height() - 1))).r;\n"
+"  dst.write(float4(s / 16.0f, 0, 0, 0), g); }\n"
+"kernel void mv_match(texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> prev [[texture(1)]], device float2* out [[buffer(0)]], constant uint4& gm [[buffer(1)]],\n"
+"                     device const float2* pred [[buffer(2)]], constant uint2& pn [[buffer(3)]], device float* bs [[buffer(4)]],\n"
+"                     uint2 b [[threadgroup_position_in_grid]], uint2 t [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+"  threadgroup float blk[64]; threadgroup float win[40 * 40]; threadgroup uint part[32]; threadgroup float zp[64];\n"
+"  int W = cur.get_width(), H = cur.get_height(); int2 o = int2(b) * 8; int L = int(gm.z);\n"
+"  int2 pq = int2(0); if (pn.x) { uint2 pb = min(b / gm.w, pn - 1); pq = int2(round(pred[pb.y * pn.x + pb.x] / float(L))); }\n"
+"  if (li < 64) { int2 p = clamp(o + int2(li % 8, li / 8), int2(0), int2(W - 1, H - 1)); blk[li] = cur.read(uint2(p)).r; zp[li] = abs(blk[li] - prev.read(uint2(p)).r); }\n"
+"  for (uint k = li; k < 1600; k += 1024) { int2 q = clamp(o + pq + int2(int(k % 40) - 16, int(k / 40) - 16), int2(0), int2(W - 1, H - 1)); win[k] = prev.read(uint2(q)).r; }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  float sad = 0; for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) sad += abs(blk[y * 8 + x] - win[(int(t.y) + y) * 40 + int(t.x) + x]);\n"
+"  uint key = (as_type<uint>(sad) & ~0x3FFu) | li;\n"
+"  key = simd_min(key); if (sl == 0) part[sg] = key;\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  if (sg == 0) { uint k2 = simd_min(sl < 32 ? part[sl] : 0xFFFFFFFFu);\n"
+"    if (sl == 0) { uint bi = k2 & 0x3FFu; float best = as_type<float>(k2 & ~0x3FFu); int2 bd = pq + int2(int(bi % 32) - 16, int(bi / 32) - 16);\n"
+"      float zsad = 0; for (int i = 0; i < 64; i++) zsad += zp[i];\n"
+"      if (zsad <= best * 1.02f + 0.05f) bd = int2(0);\n"
+"      out[b.y * gm.x + b.x] = float2(bd * L); bs[b.y * gm.x + b.x] = min(best, zsad) / 64.0f; } } }\n"
+"kernel void mv_cut(device const float* bs [[buffer(0)]], constant uint4& gm [[buffer(1)]], constant float& th [[buffer(2)]], device uint* flag [[buffer(3)]], uint li [[thread_index_in_threadgroup]]) {\n"
+"  threadgroup float acc[256]; float s = 0; uint n = gm.x * gm.y; for (uint i = li; i < n; i += 256) s += bs[i]; acc[li] = s;\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  for (uint w = 128; w > 0; w >>= 1) { if (li < w) acc[li] += acc[li + w]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"  if (li == 0) flag[0] = acc[0] / float(max(n, 1u)) > th ? 1u : 0u; }\n"
+"kernel void mv_spread(device const float2* blk [[buffer(0)]], constant uint4& roi [[buffer(1)]], constant float& sign [[buffer(2)]], device const uint* flag [[buffer(3)]],\n"
+"                      texture2d<float, access::write> mv [[texture(0)]], texture2d<float, access::read> cur [[texture(1)]], texture2d<float, access::read> prev [[texture(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x >= mv.get_width() || g.y >= mv.get_height()) return;\n"
+"  if (flag[0] != 0 || g.x >= roi.x || g.y >= roi.y) { mv.write(float4(0), g); return; }\n"
+"  uint2 nb = uint2(roi.z, roi.w);\n"
+"  float2 u = (float2(g) + 0.5f) / 32.0f - 0.5f; int2 i0 = int2(floor(u)); float2 t = u - float2(i0);\n"
+"  int2 a = clamp(i0, int2(0), int2(nb) - 1), c = clamp(i0 + 1, int2(0), int2(nb) - 1);\n"
+"  float2 v = mix(mix(blk[a.y * nb.x + a.x], blk[a.y * nb.x + c.x], t.x), mix(blk[c.y * nb.x + a.x], blk[c.y * nb.x + c.x], t.x), t.y);\n"
+"  if (all(abs(cur.read(g).rgb - prev.read(g).rgb) < 0.004f)) v = float2(0);\n"
+"  mv.write(float4(v * sign, 0, 0), g); }\n";
+
+static id<MTLComputePipelineState> g_tmv_depth, g_tmv_down, g_tmv_down2, g_tmv_match, g_tmv_cut, g_tmv_spread;
+static int g_tmv_state;   // 0 = 未编, 1 = 就绪, -1 = 失败
+static int tensor_mv_ensure_pso(void) {
+    if (g_tmv_state != 0) return g_tmv_state > 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_tensor_mv_msl) options:nil error:&e];
+    if (!lib) { g_tmv_state = -1; MLOG("【红】 张量核时域超分：光流着色器编译失败 %s", e.localizedDescription.UTF8String); return 0; }
+    g_tmv_depth = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"const_depth"] error:&e];
+    g_tmv_down  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_down"] error:&e];
+    g_tmv_down2 = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_down2"] error:&e];
+    g_tmv_match = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_match"] error:&e];
+    g_tmv_cut   = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_cut"] error:&e];
+    g_tmv_spread = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mv_spread"] error:&e];
+    if (!g_tmv_depth || !g_tmv_down || !g_tmv_down2 || !g_tmv_match || !g_tmv_cut || !g_tmv_spread) {
+        g_tmv_state = -1; MLOG("【红】 张量核时域超分：光流管线创建失败 %s", e.localizedDescription.UTF8String); return 0;
+    }
+    g_tmv_state = 1;
+    return 1;
+}
+
+static NvTensorTemp *tensor_tp_create(MTLPixelFormat cf, NSUInteger W, NSUInteger H, MTLTextureUsage du, MTLTextureUsage mu) {
+    if (!tensor_mv_ensure_pso()) return nil;
+    NvTensorTemp *tp = [NvTensorTemp new];
+    tp->w = W; tp->h = H;
+    tp->qw = (int)MAX((W + 3) / 4, 1ul); tp->qh = (int)MAX((H + 3) / 4, 1ul);
+    tp->bw = (tp->qw + 7) / 8; tp->bh = (tp->qh + 7) / 8;
+    tp->cw16 = (tp->qw + 3) / 4; tp->ch16 = (tp->qh + 3) / 4;
+    tp->cbw = (tp->cw16 + 7) / 8; tp->cbh = (tp->ch16 + 7) / 8;
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:W height:H mipmapped:NO];
+    dd.usage = du | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; dd.storageMode = MTLStorageModePrivate;
+    tp->depthTex = [g_dev newTextureWithDescriptor:dd];
+    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:W height:H mipmapped:NO];
+    md.usage = mu | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; md.storageMode = MTLStorageModePrivate;
+    tp->motionTex = [g_dev newTextureWithDescriptor:md];
+    MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cf width:W height:H mipmapped:NO];
+    pd.usage = MTLTextureUsageShaderRead; pd.storageMode = MTLStorageModePrivate;
+    tp->prevColor = [g_dev newTextureWithDescriptor:pd];
+    MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:(NSUInteger)tp->qw height:(NSUInteger)tp->qh mipmapped:NO];
+    ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; ld.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *l16d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:(NSUInteger)tp->cw16 height:(NSUInteger)tp->ch16 mipmapped:NO];
+    l16d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; l16d.storageMode = MTLStorageModePrivate;
+    for (int i = 0; i < 2; i++) {
+        tp->luma[i] = [g_dev newTextureWithDescriptor:ld];
+        tp->luma16[i] = [g_dev newTextureWithDescriptor:l16d];
+    }
+    tp->mvBlocks = [g_dev newBufferWithLength:(NSUInteger)(tp->bw * tp->bh) * 8 options:MTLResourceStorageModePrivate];
+    tp->mvCoarse = [g_dev newBufferWithLength:(NSUInteger)(tp->cbw * tp->cbh) * 8 options:MTLResourceStorageModePrivate];
+    tp->mvSad    = [g_dev newBufferWithLength:(NSUInteger)MAX(tp->bw * tp->bh, tp->cbw * tp->cbh) * 4 options:MTLResourceStorageModePrivate];
+    tp->mvFlag   = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    tp->mvArgs   = [g_dev newBufferWithLength:96 options:MTLResourceStorageModeShared];
+    NSError *te = nil;
+    tp->mvTab = tab_new(5, 3, 0, &te);
+    if (!tp->depthTex || !tp->motionTex || !tp->prevColor || !tp->luma[0] || !tp->luma[1] || !tp->luma16[0] || !tp->luma16[1]
+        || !tp->mvBlocks || !tp->mvCoarse || !tp->mvSad || !tp->mvFlag || !tp->mvArgs || !tp->mvTab) {
+        tensor_tp_release(tp);
+        return nil;
+    }
+    memset(tp->mvFlag.contents, 0, 4);
+    uint32_t *a = (uint32_t *)tp->mvArgs.contents;
+    memset(a, 0, 96);
+    // 0..15: roi (cw, ch, bw, bh); 16..31: coarse gm; 32..47: fine gm; 48..55: coarse pn(0,0); 56..63: fine pn(cbw, cbh); 64..67: cut threshold; 68..71: mv sign
+    a[4] = (uint32_t)tp->cbw; a[5] = (uint32_t)tp->cbh; a[6] = 16; a[7] = 1;
+    a[8] = (uint32_t)tp->bw;  a[9] = (uint32_t)tp->bh;  a[10] = 4; a[11] = 4;
+    a[14] = (uint32_t)tp->cbw; a[15] = (uint32_t)tp->cbh;
+    float th = 0.12f;
+    { const char *c = getenv("DM_NVN_TENSOR_CUT"); if (c && atof(c) > 0) th = (float)atof(c); }
+    float sgn = 1.0f;
+    { const char *c = getenv("DM_NVN_TENSOR_MV_SIGN"); if (c && *c) sgn = (float)atof(c); }
+    memcpy(&a[16], &th, 4);
+    memcpy(&a[17], &sgn, 4);
+    id<MTLResource> rs[] = { tp->depthTex, tp->motionTex, tp->prevColor, tp->luma[0], tp->luma[1], tp->luma16[0], tp->luma16[1],
+                             tp->mvBlocks, tp->mvCoarse, tp->mvSad, tp->mvFlag, tp->mvArgs };
+    for (size_t i = 0; i < sizeof rs / sizeof *rs; i++) res_add(rs[i]);
+    return tp;
+}
+
+// 编码光流运动矢量（以及首帧常量深度初始化）：返回是否需要向 MetalFX 时域放大器发送 reset=1
+static int tensor_tp_encode_mv(NvTensorTemp *tp, id<MTLTexture> in, NSUInteger cw, NSUInteger ch) {
+    int reset = !tp->hasPrev || tp->lastCW != cw || tp->lastCH != ch;
+    uint32_t *a = (uint32_t *)tp->mvArgs.contents;
+    a[0] = (uint32_t)cw; a[1] = (uint32_t)ch; a[2] = (uint32_t)tp->bw; a[3] = (uint32_t)tp->bh;
+    // 首帧同时填好常量深度图（1.0f）
+    if (!tp->hasPrev) {
+        id ce = enc_c_begin(NULL);
+        enc_c_table(ce, tp->mvTab);
+        tab_tex(tp->mvTab, tp->depthTex, 0);
+        [ce setComputePipelineState:g_tmv_depth];
+        enc_c_dispatch(ce, MTLSizeMake((tp->w + 15) / 16, (tp->h + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+        enc_c_end(ce);
+    }
+    int cur = tp->curIdx, prev = cur ^ 1;
+    // 1. 当前帧下采样到 1/4 和 1/16 亮度图
+    {
+        id ce = enc_c_begin(NULL);
+        enc_c_table(ce, tp->mvTab);
+        tab_tex(tp->mvTab, in, 0); tab_tex(tp->mvTab, tp->luma[cur], 1);
+        tab_buf(tp->mvTab, tp->mvArgs, 0, 0);
+        [ce setComputePipelineState:g_tmv_down];
+        enc_c_dispatch(ce, MTLSizeMake(((NSUInteger)tp->qw + 15) / 16, ((NSUInteger)tp->qh + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+        enc_c_end(ce);
+    }
+    {
+        id ce = enc_c_begin(NULL);
+        enc_c_table(ce, tp->mvTab);
+        tab_tex(tp->mvTab, tp->luma[cur], 0); tab_tex(tp->mvTab, tp->luma16[cur], 1);
+        [ce setComputePipelineState:g_tmv_down2];
+        enc_c_dispatch(ce, MTLSizeMake(((NSUInteger)tp->cw16 + 15) / 16, ((NSUInteger)tp->ch16 + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+        enc_c_end(ce);
+    }
+    if (reset) {
+        // 首帧或动态分辨率切换：标记 mvFlag=1，让 mv_spread 写出全零运动矢量
+        uint32_t one = 1; memcpy(tp->mvFlag.contents, &one, 4);
+    } else {
+        // 2. 粗层 1/16 块匹配
+        {
+            id ce = enc_c_begin(NULL);
+            enc_c_table(ce, tp->mvTab);
+            tab_tex(tp->mvTab, tp->luma16[cur], 0); tab_tex(tp->mvTab, tp->luma16[prev], 1);
+            tab_buf(tp->mvTab, tp->mvCoarse, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 16, 1);
+            tab_buf(tp->mvTab, tp->mvCoarse, 0, 2); tab_buf(tp->mvTab, tp->mvArgs, 48, 3);
+            tab_buf(tp->mvTab, tp->mvSad, 0, 4);
+            [ce setComputePipelineState:g_tmv_match];
+            enc_c_dispatch(ce, MTLSizeMake((NSUInteger)tp->cbw, (NSUInteger)tp->cbh, 1), MTLSizeMake(32, 32, 1));
+            enc_c_end(ce);
+        }
+        // 3. 切镜头判定（读取上一帧结果也可触发本帧 reset，同时本次判定写入 mvFlag 供 mv_spread 清零）
+        uint32_t prev_cut = 0; memcpy(&prev_cut, tp->mvFlag.contents, 4);
+        if (prev_cut) reset = 1;
+        {
+            id ce = enc_c_begin(NULL);
+            enc_c_table(ce, tp->mvTab);
+            tab_buf(tp->mvTab, tp->mvSad, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 16, 1);
+            tab_buf(tp->mvTab, tp->mvArgs, 64, 2); tab_buf(tp->mvTab, tp->mvFlag, 0, 3);
+            [ce setComputePipelineState:g_tmv_cut];
+            enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            enc_c_end(ce);
+        }
+        // 4. 细层 1/4 块匹配
+        {
+            id ce = enc_c_begin(NULL);
+            enc_c_table(ce, tp->mvTab);
+            tab_tex(tp->mvTab, tp->luma[cur], 0); tab_tex(tp->mvTab, tp->luma[prev], 1);
+            tab_buf(tp->mvTab, tp->mvBlocks, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 32, 1);
+            tab_buf(tp->mvTab, tp->mvCoarse, 0, 2); tab_buf(tp->mvTab, tp->mvArgs, 56, 3);
+            tab_buf(tp->mvTab, tp->mvSad, 0, 4);
+            [ce setComputePipelineState:g_tmv_match];
+            enc_c_dispatch(ce, MTLSizeMake((NSUInteger)tp->bw, (NSUInteger)tp->bh, 1), MTLSizeMake(32, 32, 1));
+            enc_c_end(ce);
+        }
+    }
+    // 5. 铺开运动矢量图（静止像素自动归零，切镜头/重置时全零）
+    {
+        id ce = enc_c_begin(NULL);
+        enc_c_table(ce, tp->mvTab);
+        tab_buf(tp->mvTab, tp->mvBlocks, 0, 0); tab_buf(tp->mvTab, tp->mvArgs, 0, 1);
+        tab_buf(tp->mvTab, tp->mvArgs, 68, 2); tab_buf(tp->mvTab, tp->mvFlag, 0, 3);
+        tab_tex(tp->mvTab, tp->motionTex, 0); tab_tex(tp->mvTab, in, 1); tab_tex(tp->mvTab, tp->prevColor, 2);
+        [ce setComputePipelineState:g_tmv_spread];
+        enc_c_dispatch(ce, MTLSizeMake((tp->w + 15) / 16, (tp->h + 15) / 16, 1), MTLSizeMake(16, 16, 1));
+        enc_c_end(ce);
+    }
+    args_dirty_all();
+    tp->curIdx ^= 1;
+    tp->lastCW = cw; tp->lastCH = ch; tp->hasPrev = 1;
+    return reset;
+}
 
 // 出口层绑定恰好 1 张贴图 + 1 张图 + 1 个推常量槽时返回那个槽号，否则 -1（tensor_rect / tensor_rect_io 两族共用）
 static int tensor_push_slot(NvShader *cs) {
@@ -206,30 +444,75 @@ static id<MTLTexture> tensor_fix_in(id<MTLTexture> src, NSUInteger W, NSUInteger
     return fx;
 }
 // 放大器按（输入格式、输出格式、输出尺寸）一个，输入容量固定等于输出尺寸（网络放大 1–4 倍，输入不会大过输出）；输入图尺寸不等时先拷进定尺寸输入图（tensor_fix_in），
-//   有效区域交 inputContentWidth / Height。原先按输入图尺寸精确缓存 4 个：游戏动态降分辨率时输入尺寸一直变（854x480、763x429、683x384…），放大器跟着反复新建、挤掉旧的；
-//   第三类 GPU 挂死 4/4 份样本（M1 Pro / M2，时之笛）都紧跟在这之后（D-698W / D-KV2T / D-P2RA / D-EA46）
-static NvDlss *tensor_scaler_for(MTLPixelFormat cf, NSUInteger cw, NSUInteger ch, id<MTLTexture> o) {
-    for (int i = 0; i < 4; i++) { NvDlss *f = g_tensor_fx[i]; if (f && f->cf == cf && f->of == o.pixelFormat && f->ow == o.width && f->oh == o.height) return f; }
-    Class scl = dlss_class("MTLFXSpatialScalerDescriptor");
-    if (!scl) { RED_ONCE(160, "张量核网络顶替：这台设备没有 MetalFX 空间放大，输出图这一遍不写"); return nil; }
-    MTLFXSpatialScalerDescriptor *sd = [scl new]; BOOL m4 = !g_m3; id sc = nil;
-    sd.colorTextureFormat = cf; sd.outputTextureFormat = o.pixelFormat; sd.inputWidth = o.width; sd.inputHeight = o.height; sd.outputWidth = o.width; sd.outputHeight = o.height;
-    BOOL ldr = cf == MTLPixelFormatRGBA8Unorm || cf == MTLPixelFormatBGRA8Unorm || cf == MTLPixelFormatRGBA8Unorm_sRGB || cf == MTLPixelFormatBGRA8Unorm_sRGB || cf == MTLPixelFormatRGB10A2Unorm;
-    sd.colorProcessingMode = ldr ? MTLFXSpatialScalerColorProcessingModePerceptual : MTLFXSpatialScalerColorProcessingModeHDR;
-    if (m4) { if (@available(macOS 26.0, iOS 26.0, *)) { id comp = present_fx_compiler(); if (comp) sc = [sd newSpatialScalerWithDevice:g_dev compiler:comp]; } }
-    else sc = [sd newSpatialScalerWithDevice:g_dev];
-    if (!sc) { RED_ONCE(161, "张量核网络顶替：建 MetalFX 空间放大器失败（%lux%lu 格式 %lu → %lux%lu 格式 %lu），输出图这一遍不写", (unsigned long)cw, (unsigned long)ch,
+//   有效区域交 inputContentWidth / Height。优先使用 MetalFX 时域模式（MTLFXTemporalScaler，配合 GPU 金字塔运动矢量与切镜头自动重置，消除亚像素抖动屏闪），
+//   设备不支持、放大倍数超出时域上限或 DM_NVN_TENSOR_TEMPORAL=0 时自动回退 MetalFX 空间放大。
+static NvDlss *tensor_scaler_for(MTLPixelFormat cf, NSUInteger cw, NSUInteger ch, id<MTLTexture> o, NvTensorTemp *__strong *out_tp) {
+    if (out_tp) *out_tp = nil;
+    for (int i = 0; i < 4; i++) {
+        NvDlss *f = g_tensor_fx[i];
+        if (f && f->cf == cf && f->of == o.pixelFormat && f->ow == o.width && f->oh == o.height) {
+            if (out_tp) *out_tp = g_tensor_tp[i];
+            return f;
+        }
+    }
+    BOOL m4 = !g_m3; id sc = nil; BOOL spatial = YES; NvTensorTemp *tp = nil;
+    Class tc = dlss_class("MTLFXTemporalScalerDescriptor");
+    double maxs = tc ? (double)[tc supportedInputContentMaxScaleForDevice:g_dev] : 0.0;
+    double need = MAX((double)o.width / (double)MAX(cw, 1u), (double)o.height / (double)MAX(ch, 1u));
+    if (nvn_fx_temporal_decide(getenv("DM_NVN_TENSOR_TEMPORAL"), tc != nil, need, maxs)) {
+        MTLFXTemporalScalerDescriptor *td = [tc new];
+        td.colorTextureFormat = cf;
+        td.depthTextureFormat = MTLPixelFormatR16Float;
+        td.motionTextureFormat = MTLPixelFormatRG16Float;
+        td.outputTextureFormat = o.pixelFormat;
+        td.inputWidth = o.width; td.inputHeight = o.height;
+        td.outputWidth = o.width; td.outputHeight = o.height;
+        td.inputContentPropertiesEnabled = YES;
+        td.inputContentMinScale = 1.0f;
+        td.inputContentMaxScale = (float)maxs;
+        td.autoExposureEnabled = NO;
+        if (m4) { if (@available(macOS 26.0, iOS 26.0, *)) { id comp = present_fx_compiler(); if (comp) sc = [td newTemporalScalerWithDevice:g_dev compiler:comp]; } }
+        else sc = [td newTemporalScalerWithDevice:g_dev];
+        if (sc) {
+            id<MTLFXTemporalScalerBase> ts = sc;
+            ts.depthReversed = NO;
+            tp = tensor_tp_create(cf, o.width, o.height, ts.depthTextureUsage, ts.motionTextureUsage);
+            if (tp) {
+                spatial = NO;
+            } else {
+                sc = nil;
+            }
+        }
+    }
+    if (!sc) {
+        Class scl = dlss_class("MTLFXSpatialScalerDescriptor");
+        if (!scl) { RED_ONCE(160, "张量核网络顶替：这台设备没有 MetalFX 放大器，输出图这一遍不写"); return nil; }
+        MTLFXSpatialScalerDescriptor *sd = [scl new];
+        sd.colorTextureFormat = cf; sd.outputTextureFormat = o.pixelFormat; sd.inputWidth = o.width; sd.inputHeight = o.height; sd.outputWidth = o.width; sd.outputHeight = o.height;
+        BOOL ldr = cf == MTLPixelFormatRGBA8Unorm || cf == MTLPixelFormatBGRA8Unorm || cf == MTLPixelFormatRGBA8Unorm_sRGB || cf == MTLPixelFormatBGRA8Unorm_sRGB || cf == MTLPixelFormatRGB10A2Unorm;
+        sd.colorProcessingMode = ldr ? MTLFXSpatialScalerColorProcessingModePerceptual : MTLFXSpatialScalerColorProcessingModeHDR;
+        if (m4) { if (@available(macOS 26.0, iOS 26.0, *)) { id comp = present_fx_compiler(); if (comp) sc = [sd newSpatialScalerWithDevice:g_dev compiler:comp]; } }
+        else sc = [sd newSpatialScalerWithDevice:g_dev];
+        spatial = YES;
+    }
+    if (!sc) { RED_ONCE(161, "张量核网络顶替：建 MetalFX 放大器失败（%lux%lu 格式 %lu → %lux%lu 格式 %lu），输出图这一遍不写", (unsigned long)cw, (unsigned long)ch,
                         (unsigned long)cf, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)o.pixelFormat); return nil; }
-    id<MTLFence> fence = m4 ? [g_dev newFence] : g_fence3; [(id<MTLFXSpatialScalerBase>)sc setFence:fence];
+    id<MTLFence> fence = m4 ? [g_dev newFence] : g_fence3;
+    if (spatial) [(id<MTLFXSpatialScalerBase>)sc setFence:fence];
+    else [(id<MTLFXTemporalScalerBase>)sc setFence:fence];
     int slot = (int)(g_tensor_up % 4); for (int i = 0; i < 4; i++) if (!g_tensor_fx[i]) { slot = i; break; }
     if (g_tensor_fx[slot]) defer_obj_unref(g_tensor_fx[slot]->scaler);
-    NvDlss *f = [NvDlss new]; f->scaler = sc; f->spatial = YES; f->m4 = m4;
-    f->cf = cf; f->of = o.pixelFormat; f->iw = o.width; f->ih = o.height; f->ow = o.width; f->oh = o.height; g_tensor_fx[slot] = f;
-    MLOG("张量核网络顶替：MetalFX 空间放大（%s）格式 %lu → %lux%lu 格式 %lu，输入容量 %lux%lu（这一遍输入 %lux%lu，有效区域交 inputContentWidth / Height）", m4 ? "Metal 4" : "Metal 3",
+    if (g_tensor_tp[slot]) { tensor_tp_release(g_tensor_tp[slot]); g_tensor_tp[slot] = nil; }
+    NvDlss *f = [NvDlss new]; f->scaler = sc; f->spatial = spatial; f->m4 = m4;
+    f->cf = cf; f->of = o.pixelFormat; f->iw = o.width; f->ih = o.height; f->ow = o.width; f->oh = o.height;
+    g_tensor_fx[slot] = f; g_tensor_tp[slot] = tp;
+    if (out_tp) *out_tp = tp;
+    MLOG("张量核网络顶替：MetalFX %s放大（%s）格式 %lu → %lux%lu 格式 %lu，输入容量 %lux%lu（这一遍输入 %lux%lu，有效区域交 inputContentWidth / Height）",
+         spatial ? "空间" : "时域", m4 ? "Metal 4" : "Metal 3",
          (unsigned long)cf, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)o.pixelFormat, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)cw, (unsigned long)ch);
     return f;
 }
-static NvDlss *tensor_scaler(id<MTLTexture> c, id<MTLTexture> o) { return tensor_scaler_for(c.pixelFormat, c.width, c.height, o); }
+static NvDlss *tensor_scaler(id<MTLTexture> c, id<MTLTexture> o, NvTensorTemp *__strong *out_tp) { return tensor_scaler_for(c.pixelFormat, c.width, c.height, o, out_tp); }
 
 // 写目标用同一份存储的恒等通道视图（同 Ryujinx：存储图像绑恒等通道视图）：按贴图编号取到的是采样用视图，登记带通道重排（R11G11B10F 的 a = 1 等）时
 //   是重排视图，Metal 给它的用途只有 ShaderRead；拿它去 dlss_usage 就缺渲染目标用途，tex_upgrade 新建一张、整张拷贝、换进序号表，下次又在新底图上建重排视图，
@@ -297,36 +580,39 @@ static void tensor_standin(NvShader *cs) {
     id<MTLTexture> ot = o;
     if (part && !(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
     int fuse_fix = dom && (src.width != ot.width || src.height != ot.height) && rc[0] == src.width && rc[1] == src.height;
-    id<MTLTexture> in = nil; NvDlss *f = nil; id<MTLFXSpatialScalerBase> ss = nil;
+    id<MTLTexture> in = nil; NvDlss *f = nil; NvTensorTemp *tp = nil;
+    MTLTextureUsage cu = 0, ou = 0;
     int fk = -1, need_clear = 0;
     if (fuse_fix) {
-        f = tensor_scaler_for(MTLPixelFormatRGBA16Float, src.width, src.height, ot);
+        f = tensor_scaler_for(MTLPixelFormatRGBA16Float, src.width, src.height, ot, &tp);
         if (!f) { g_tensor_red++; return; }
-        ss = f->scaler;
-        if (part && (ot.usage & ss.outputTextureUsage) != ss.outputTextureUsage) { g_tensor_red++; RED_ONCE(165, "张量核网络顶替：MetalFX 要的输出用途 %#lx 临时图没有，输出图这一遍不写", (unsigned long)ss.outputTextureUsage); return; }
+        cu = f->spatial ? [(id<MTLFXSpatialScalerBase>)f->scaler colorTextureUsage] : [(id<MTLFXTemporalScalerBase>)f->scaler colorTextureUsage];
+        ou = f->spatial ? [(id<MTLFXSpatialScalerBase>)f->scaler outputTextureUsage] : [(id<MTLFXTemporalScalerBase>)f->scaler outputTextureUsage];
+        if (part && (ot.usage & ou) != ou) { g_tensor_red++; RED_ONCE(165, "张量核网络顶替：MetalFX 要的输出用途 %#lx 临时图没有，输出图这一遍不写", (unsigned long)ou); return; }
         c = dlss_usage(tc, c, MTLTextureUsageShaderRead);
         if (!crop) src = c;
         if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);
-        else ot = o = dlss_usage(to, o, ss.outputTextureUsage);
-        fk = tensor_fix_get(MTLPixelFormatRGBA16Float, f->iw, f->ih, rc[0], rc[1], ss.colorTextureUsage | MTLTextureUsageShaderWrite, &need_clear);
+        else ot = o = dlss_usage(to, o, ou);
+        fk = tensor_fix_get(MTLPixelFormatRGBA16Float, f->iw, f->ih, rc[0], rc[1], cu | MTLTextureUsageShaderWrite, &need_clear);
         if (fk < 0) { g_tensor_red++; return; }
         in = g_tensor_fix[fk].t;
-        if ((in.usage & ss.colorTextureUsage) != ss.colorTextureUsage) { g_tensor_red++; RED_ONCE(164, "张量核网络顶替：MetalFX 要的输入用途 %#lx 平方 / 裁块临时图没有，输出图这一遍不写", (unsigned long)ss.colorTextureUsage); return; }
+        if ((in.usage & cu) != cu) { g_tensor_red++; RED_ONCE(164, "张量核网络顶替：MetalFX 要的输入用途 %#lx 平方 / 裁块临时图没有，输出图这一遍不写", (unsigned long)cu); return; }
     } else {
         in = dom ? tensor_sq_tex(src.width, src.height) : src;   // what MetalFX reads: the input itself, its crop, or its signed square / sRGB decode (see the file header)
         if (!in) { g_tensor_red++; return; }
-        f = tensor_scaler(in, ot);
+        f = tensor_scaler(in, ot, &tp);
         if (!f) { g_tensor_red++; return; }
-        ss = f->scaler;
-        if (part && (ot.usage & ss.outputTextureUsage) != ss.outputTextureUsage) { g_tensor_red++; RED_ONCE(165, "张量核网络顶替：MetalFX 要的输出用途 %#lx 临时图没有，输出图这一遍不写", (unsigned long)ss.outputTextureUsage); return; }
-        if (in == c) in = c = dlss_usage(tc, c, ss.colorTextureUsage);
+        cu = f->spatial ? [(id<MTLFXSpatialScalerBase>)f->scaler colorTextureUsage] : [(id<MTLFXTemporalScalerBase>)f->scaler colorTextureUsage];
+        ou = f->spatial ? [(id<MTLFXSpatialScalerBase>)f->scaler outputTextureUsage] : [(id<MTLFXTemporalScalerBase>)f->scaler outputTextureUsage];
+        if (part && (ot.usage & ou) != ou) { g_tensor_red++; RED_ONCE(165, "张量核网络顶替：MetalFX 要的输出用途 %#lx 临时图没有，输出图这一遍不写", (unsigned long)ou); return; }
+        if (in == c) in = c = dlss_usage(tc, c, cu);
         else {
             c = dlss_usage(tc, c, MTLTextureUsageShaderRead);
             if (!crop) src = c;
-            if ((in.usage & ss.colorTextureUsage) != ss.colorTextureUsage) { g_tensor_red++; RED_ONCE(164, "张量核网络顶替：MetalFX 要的输入用途 %#lx 平方 / 裁块临时图没有，输出图这一遍不写", (unsigned long)ss.colorTextureUsage); return; }
+            if ((in.usage & cu) != cu) { g_tensor_red++; RED_ONCE(164, "张量核网络顶替：MetalFX 要的输入用途 %#lx 平方 / 裁块临时图没有，输出图这一遍不写", (unsigned long)cu); return; }
         }
         if (part) o = dlss_usage(to, o, MTLTextureUsageShaderRead);   // 拷贝目标：拷贝不要额外用途，只保证它已解析
-        else ot = o = dlss_usage(to, o, ss.outputTextureUsage);
+        else ot = o = dlss_usage(to, o, ou);
     }
     zskip_del(to->serial);
     pkg_gpu_wrote(to, 0, 0, 1, 0, 0, (uint32_t)to->d.width, (uint32_t)to->d.height);
@@ -347,14 +633,37 @@ static void tensor_standin(NvShader *cs) {
             had_barrier = 1;
         }
         if (in.width != f->iw || in.height != f->ih) {   // 输入图不等于放大器输入容量：有效区域拷进定尺寸输入图（tensor_fix_in）
-            if (!(in = tensor_fix_in(in, f->iw, f->ih, rc[0], rc[1], ss.colorTextureUsage))) { g_tensor_red++; return; }
+            if (!(in = tensor_fix_in(in, f->iw, f->ih, rc[0], rc[1], cu))) { g_tensor_red++; return; }
             had_barrier = 1;
         }
     }
+    int tp_reset = 0;
+    if (!f->spatial && tp) {
+        tp_reset = tensor_tp_encode_mv(tp, in, rc[0], rc[1]);
+        had_barrier = 1;
+        g_tensor_temporal_runs++;
+    }
     if (!had_barrier) { (void)blit(); enc_close_blit(); }   // 前一侧全屏障（同 dlss_eval）
-    uint64_t a[15] = {0}; a[11] = rc[0]; a[12] = rc[1]; a[13] = 1;   // 输入内容宽高：有效区域（不成立 / 这一族以外 = 整张输入图）
-    if (rec_on()) { rec_t *r = rec_put(RO_FX, 5); memcpy(r->a, a, sizeof a); r->a[0] = rec_obj(f->scaler); r->a[1] = rec_obj(in); r->a[2] = rec_obj(nil); r->a[3] = rec_obj(nil); r->a[4] = rec_obj(ot); }
-    else { a[0] = (uint64_t)(__bridge void *)f->scaler; a[1] = (uint64_t)(__bridge void *)in; a[4] = (uint64_t)(__bridge void *)ot; dlss_fx_run(g_cb, a); }
+    uint64_t a[15] = {0};
+    a[5] = rec_f(0.0f); a[6] = rec_f(0.0f); a[7] = rec_f(1.0f); a[8] = rec_f(1.0f); a[9] = rec_f(1.0f);
+    a[10] = (uint64_t)tp_reset; a[11] = rc[0]; a[12] = rc[1]; a[13] = f->spatial ? 1 : 0;
+    if (rec_on()) {
+        rec_t *r = rec_put(RO_FX, 5); memcpy(r->a, a, sizeof a);
+        r->a[0] = rec_obj(f->scaler); r->a[1] = rec_obj(in);
+        r->a[2] = rec_obj(!f->spatial && tp ? tp->depthTex : nil);
+        r->a[3] = rec_obj(!f->spatial && tp ? tp->motionTex : nil);
+        r->a[4] = rec_obj(ot);
+    } else {
+        a[0] = (uint64_t)(__bridge void *)f->scaler; a[1] = (uint64_t)(__bridge void *)in;
+        a[2] = (uint64_t)(__bridge void *)(!f->spatial && tp ? tp->depthTex : nil);
+        a[3] = (uint64_t)(__bridge void *)(!f->spatial && tp ? tp->motionTex : nil);
+        a[4] = (uint64_t)(__bridge void *)ot;
+        dlss_fx_run(g_cb, a);
+    }
+    if (!f->spatial && tp) {   // 保存本帧有效区域供下一帧光流计算（紧跟 MetalFX 之后，同一命令缓冲按序执行）
+        enc_b_copy_texture(blit(), in, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(rc[0], rc[1], 1), tp->prevColor, 0, 0, MTLOriginMake(0, 0, 0));
+        enc_close_blit();
+    }
     if (part) {   // 拷贝编码器开时等此前全部工作（含 MetalFX），把临时图拷到输出区域起点
         enc_b_copy_texture(blit(), ot, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(rc[4], rc[5], 1), o, 0, 0, MTLOriginMake(rc[2], rc[3], 0));
         enc_close_blit();

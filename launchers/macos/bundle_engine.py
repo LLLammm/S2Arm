@@ -509,7 +509,10 @@ def snapshot_fields(destination):
     keys = {}
     for st in SNAP_STAGES:
         keys[st] = subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && stage_files_key "$2" "$1"', "_", str(destination), st],
-                                  check=True, capture_output=True, text=True).stdout.strip()
+                                  check=True, capture_output=True, text=True,
+                                  env=dict(os.environ, S2A_PYTHON=sys.executable)).stdout.strip()
+        if len(keys[st]) != 16 or any(c not in "0123456789abcdef" for c in keys[st]):
+            raise RuntimeError(f"Invalid stage key for {st}: {keys[st]!r}")
     listed = _git_out(destination, "ls-files", "-co", "--exclude-standard", "-z").decode("utf-8", "surrogateescape").split("\0")
     return dict(commit=_git_out(destination, "rev-parse", "HEAD").decode().strip(),
                 stageFilesKeys=keys,
@@ -537,7 +540,7 @@ def reader_values(destination):
                        *((f"sh_key_{st}", f'stage_files_key {st} "$1"') for st in SNAP_STAGES),
                        ("sh_root_src", 'source "$1/pack/roots.sh" && _root_head')):
         p = subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && ' + call, "_", destination], capture_output=True, text=True,
-                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", S2A_PYTHON=sys.executable))
         out[name] = [p.returncode, p.stdout]
     p = subprocess.run([sys.executable, "-B", "-I", "-c", PROBE_PY, destination], capture_output=True, text=True, check=True)
     out.update(json.loads(p.stdout))

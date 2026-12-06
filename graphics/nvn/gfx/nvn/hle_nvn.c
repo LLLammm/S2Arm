@@ -3498,7 +3498,11 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     o->nactive = s->nactive > 0 ? (s->nactive < s->ntex ? s->nactive : s->ntex) : s->ntex;   // 未显式设过就按全部纹理可用
     memcpy(o->tex, s->tex, sizeof o->tex);
     // SDK initializes the crop to the full first window texture (see docs/window_queries.md).
-    if (o->ntex > 0 && o->tex[0]) { o->crop[2] = (int)CTX(o->tex[0])->d.width; o->crop[3] = (int)CTX(o->tex[0])->d.height; }
+    if (o->ntex > 0 && o->tex[0]) {
+        o->crop[2] = (int)CTX(o->tex[0])->d.width; o->crop[3] = (int)CTX(o->tex[0])->d.height;
+        extern void nvn_be_set_game_res(uint32_t w, uint32_t h) __attribute__((weak));
+        if (nvn_be_set_game_res) nvn_be_set_game_res((uint32_t)o->crop[2], (uint32_t)o->crop[3]);
+    }
     for (int i = 0; i < o->ntex; i++) if (o->tex[i]) nvn_be_xv_window_tex(CTX(o->tex[i])->serial);
     // 上屏翻转按建窗口那一刻的原点定（真机驱动：SetWindowOriginMode 只存设备字段，绘制随它变；窗口图像的行序在建窗口时定下）。先建窗口、后设左上角的游戏
     //   （01002EF01A316000：窗口建在缺省左下角之后才设左上）绘制按左上、上屏仍翻；原先上屏跟当前原点走，整幅画面上下颠倒（诊断里 342 款只有它先建窗口后改原点）
@@ -3557,6 +3561,10 @@ NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     int v[4] = {x, y, ww, hh};
     if (memcmp(o->crop, v, sizeof v)) LOG("[nvn] WindowCrop %d,%d %dx%d", x, y, ww, hh);
     memcpy(o->crop, v, sizeof v);
+    if (ww > 0 && hh > 0) {
+        extern void nvn_be_set_game_res(uint32_t w, uint32_t h) __attribute__((weak));
+        if (nvn_be_set_game_res) nvn_be_set_game_res((uint32_t)ww, (uint32_t)hh);
+    }
     dm_vi_layer_crop_clear();   // 真机 SDK 把它推到系统窗口，盖掉之前 nn::vi::SetLayerCrop 设的（host_adapt.m：谁最后写算谁）
 }
 NVN(nvnWindowGetCrop, void, const NVNwindow *w, NVNrectangle *crop) {

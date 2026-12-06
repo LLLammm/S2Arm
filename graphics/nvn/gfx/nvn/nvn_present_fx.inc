@@ -83,7 +83,10 @@ static NvPresentFX *present_fx_for(int slot, id<MTLTexture> src, id<MTLTexture> 
     double cw = crop && (crop[2] || crop[3]) ? crop[2] : (double)src.width, ch = crop && (crop[2] || crop[3]) ? crop[3] : (double)src.height;
     double ca = s2a_cpatch_present_aspect();   // 自适应画幅补丁开着：视口按当前画幅拉满（同 nvn_mtl.m present_blit）
     pf_vp pv = ca > 0 ? pf_viewport(dst.width, dst.height, ca, 1) : pf_viewport(dst.width, dst.height, cw, ch);
-    NSUInteger ow = (NSUInteger)pv.w, oh = (NSUInteger)pv.h;
+    uint32_t ow32 = (uint32_t)pv.w, oh32 = (uint32_t)pv.h;
+    uint32_t tw = 0, th = 0;
+    if (rs_outres_target(&tw, &th)) nvn_outres_clamp_vp(tw, th, &ow32, &oh32);
+    NSUInteger ow = (NSUInteger)ow32, oh = (NSUInteger)oh32;
     if (ow <= (NSUInteger)cw + 1 && oh <= (NSUInteger)ch + 1) return nil;
     return present_fx_prepare(slot, (NSUInteger)cw, (NSUInteger)ch, ow, oh, m4);
 }

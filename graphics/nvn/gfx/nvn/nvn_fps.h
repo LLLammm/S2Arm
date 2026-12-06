@@ -3,6 +3,16 @@
 
 #define NVN_FPS_MIN_HZ 24
 #define NVN_FPS_MAX_HZ 1000
+static inline int nvn_fps_parse_inline(const char *e) {
+    if (!e || !*e) return -1;
+    if (e[0] == '0' && e[1] == '\0') return 0;
+    int v = 0;
+    for (const char *p = e; *p; p++) {
+        if (*p < '0' || *p > '9' || p - e >= 4) return -1;
+        v = v * 10 + (*p - '0');
+    }
+    return v >= NVN_FPS_MIN_HZ && v <= NVN_FPS_MAX_HZ ? v : -1;
+}
 int nvn_fps_parse(const char *value);   // "0" → 0；24–1000 的十进制整数 → 该值；其它 → -1（纯函数，单测直接调）
 int nvn_fps_limit(void);   // 生效上限：帧率没被补丁抬高时为 0（不压游戏原生出图率）
 int nvn_fps_limit_set(void);   // S2A_FPS：0 / 未设（不额外限帧）或 24–1000，首次用到时读、每次进程内重启重读；坏值起局退出

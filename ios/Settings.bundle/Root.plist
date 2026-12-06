@@ -52,6 +52,20 @@
         </dict>
         <dict>
             <key>Type</key>
+            <string>PSMultiValueSpecifier</string>
+            <key>Title</key>
+            <string>Output Resolution</string>
+            <key>Key</key>
+            <string>S2AOutputResolution</string>
+            <key>DefaultValue</key>
+            <string>auto</string>
+            <key>Titles</key>
+            <array><string>Auto</string><string>720p</string><string>900p</string><string>1080p</string><string>1440p</string></array>
+            <key>Values</key>
+            <array><string>auto</string><string>720p</string><string>900p</string><string>1080p</string><string>1440p</string></array>
+        </dict>
+        <dict>
+            <key>Type</key>
             <string>PSGroupSpecifier</string>
             <key>FooterText</key>
             <string>Reduces jagged edges in the final game picture; may also soften text and detail. Off still keeps the game’s own anti-aliasing.</string>
@@ -106,9 +120,9 @@
             <key>DefaultValue</key>
             <string>0</string>
             <key>Titles</key>
-            <array><string>30 FPS</string><string>60 FPS</string><string>120 FPS</string><string>Unlimited</string></array>
+            <array><string>30 FPS</string><string>40 FPS</string><string>45 FPS</string><string>60 FPS</string><string>90 FPS</string><string>120 FPS</string><string>Unlimited</string></array>
             <key>Values</key>
-            <array><string>30</string><string>60</string><string>120</string><string>0</string></array>
+            <array><string>30</string><string>40</string><string>45</string><string>60</string><string>90</string><string>120</string><string>0</string></array>
         </dict>
         <dict>
             <key>Type</key>

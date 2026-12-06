@@ -24,16 +24,61 @@
 //   - 张量核网络顶替 / DLSS 求值按存储尺寸的比值配 MetalFX：它们读写的放大图先退回原尺寸（nvn_mtl.m dispatch / nvn_dlss.inc dlss_eval）。
 #import <objc/runtime.h>
 
-static double g_rs = -1;   // 设定比例（S2A_RES_SCALE；1 = 关）
+static double g_rs = -1;   // 设定比例（S2A_RES_SCALE 或由 S2A_OUTPUT_RES 推算；1 = 关）
+static _Atomic uint32_t g_game_res_w, g_game_res_h;
+static uint32_t g_outres_w, g_outres_h;
+static int g_outres_init;
+
+static void rs_outres_init(void) {
+    if (g_outres_init) return;
+    g_outres_init = 1;
+    const char *e = getenv("S2A_OUTPUT_RES");
+    if (!e || !*e) return;
+    uint32_t tw = 0, th = 0;
+    int rc = nvn_outres_parse(e, &tw, &th);
+    if (rc < 0) {
+        MLOG("【红】 输出分辨率：S2A_OUTPUT_RES=%s 无效（支持 auto / 540p / 720p / 900p / 1080p / 1440p / 2160p / WxH），按 auto", e);
+        return;
+    }
+    if (rc > 0) {
+        g_outres_w = tw; g_outres_h = th;
+        MLOG("输出分辨率：S2A_OUTPUT_RES=%s → 目标 %ux%u", e, tw, th);
+    }
+}
+static int rs_outres_target(uint32_t *w, uint32_t *h) {
+    rs_outres_init();
+    if (w) *w = g_outres_w;
+    if (h) *h = g_outres_h;
+    return g_outres_w > 0 && g_outres_h > 0;
+}
+void nvn_be_set_game_res(uint32_t w, uint32_t h) {
+    if (!w || !h) return;
+    uint32_t pw = atomic_exchange(&g_game_res_w, w);
+    uint32_t ph = atomic_exchange(&g_game_res_h, h);
+    // 若用户指定了 S2A_OUTPUT_RES 且未显式指定非 1 的 S2A_RES_SCALE，在拿到游戏窗口基准尺寸时重算等效倍率
+    if ((pw != w || ph != h) && rs_outres_target(NULL, NULL)) {
+        const char *es = getenv("S2A_RES_SCALE");
+        double ev = es && *es ? atof(es) : 1.0;
+        if (!(es && *es) || fabs(ev - 1.0) < 1e-6) g_rs = -1;
+    }
+}
 static double rs_setting(void) {
     if (g_rs < 0) {
         const char *e = getenv("S2A_RES_SCALE"); double v = e && *e ? atof(e) : 1.0;
         if (!(v > 0)) v = 1.0;
-        if (v > 4.0) { MLOG("内部分辨率：S2A_RES_SCALE=%s 大于 4，按 4", e); v = 4.0; }   // 大于 1 不再按 1（放大），上限 4
-        if (v < 0.25) { MLOG("内部分辨率：S2A_RES_SCALE=%s 小于 0.25，按 0.25", e); v = 0.25; }
+        uint32_t tw = 0, th = 0;
+        if (fabs(v - 1.0) < 1e-6 && rs_outres_target(&tw, &th)) {
+            uint32_t gw = atomic_load(&g_game_res_w), gh = atomic_load(&g_game_res_h);
+            if (gw > 0 && gh > 0) {
+                v = nvn_outres_scale(tw, th, gw, gh);
+                MLOG("内部分辨率：按指定输出分辨率 %ux%u（游戏窗口 %ux%u）推算倍率 %.3f", tw, th, gw, gh, v);
+            }
+        }
+        if (v > 4.0) { MLOG("内部分辨率：S2A_RES_SCALE=%s 大于 4，按 4", e ? e : ""); v = 4.0; }   // 大于 1 不再按 1（放大），上限 4
+        if (v < 0.25) { MLOG("内部分辨率：S2A_RES_SCALE=%s 小于 0.25，按 0.25", e ? e : ""); v = 0.25; }
         g_rs = v;
-        if (v < 1.0) MLOG("内部分辨率：可缩的渲染目标按 %.3f 画（S2A_RES_SCALE；游戏看不见，上屏放大回来）", v);
-        else if (v > 1.0) MLOG("内部分辨率：可放大的渲染目标按 %.3f 倍画（S2A_RES_SCALE；游戏看不见，窗口贴图也按倍率画、上屏按存储尺寸取）", v);
+        if (v < 1.0) MLOG("内部分辨率：可缩的渲染目标按 %.3f 画（S2A_RES_SCALE / S2A_OUTPUT_RES；游戏看不见，上屏放大回来）", v);
+        else if (v > 1.0) MLOG("内部分辨率：可放大的渲染目标按 %.3f 倍画（S2A_RES_SCALE / S2A_OUTPUT_RES；游戏看不见，窗口贴图也按倍率画、上屏按存储尺寸取）", v);
     }
     return g_rs;
 }
