@@ -35,20 +35,21 @@ static void test_sh_release_policy(void) {
 }
 
 static void test_fx_temporal_policy(void) {
-    // 默认开启时域超分（设备支持、确实在放大 >1.0x 且倍率不超过上限）
-    CHECK(nvn_fx_temporal_decide(NULL, 1, 1.5, 3.0) == 1, "default 1.5x <= 3.0x should use temporal");
-    CHECK(nvn_fx_temporal_decide(NULL, 1, 2.25, 3.0) == 1, "default 2.25x <= 3.0x should use temporal");
-    CHECK(nvn_fx_temporal_decide(NULL, 1, 3.0, 3.0) == 1, "boundary 3.0x <= 3.0x should use temporal");
-    // 1.0x（不放大）不走时域放大，省下整套时域历史显存
-    CHECK(nvn_fx_temporal_decide(NULL, 1, 1.0, 3.0) == 0, "1.0x no-upscale must skip temporal");
+    // 默认走低开销空间放大（避免 iOS 27 无 ANE 私有权限时回退 MPSGraph 导致建核卡顿、过热降频及 HUD 切换）
+    CHECK(nvn_fx_temporal_decide(NULL, 1, 1.5, 3.0) == 0, "default should use spatial");
+    CHECK(nvn_fx_temporal_decide(NULL, 1, 2.25, 3.0) == 0, "default 2.25x should use spatial");
+    CHECK(nvn_fx_temporal_decide("", 1, 1.5, 3.0) == 0, "empty env should use spatial");
+    CHECK(nvn_fx_temporal_decide("0", 1, 1.5, 3.0) == 0, "env=0 forces spatial");
+    // 显式开启 DM_NVN_TENSOR_TEMPORAL=1（且设备支持、确实在放大 >1.0x、未超上限）才启用时域
+    CHECK(nvn_fx_temporal_decide("1", 1, 1.5, 3.0) == 1, "env=1 enables temporal for 1.5x <= 3.0x");
+    CHECK(nvn_fx_temporal_decide("1", 1, 2.25, 3.0) == 1, "env=1 enables temporal for 2.25x <= 3.0x");
+    CHECK(nvn_fx_temporal_decide("1", 1, 3.0, 3.0) == 1, "env=1 boundary 3.0x <= 3.0x enables temporal");
+    // 1.0x（不放大）即使设了 env=1 也不走时域放大
     CHECK(nvn_fx_temporal_decide("1", 1, 1.0, 3.0) == 0, "1.0x must skip temporal even with env=1");
     // 倍率超过设备时域上限 → 安全回退空间放大
-    CHECK(nvn_fx_temporal_decide(NULL, 1, 3.5, 3.0) == 0, "3.5x > 3.0x must fallback to spatial");
+    CHECK(nvn_fx_temporal_decide("1", 1, 3.5, 3.0) == 0, "3.5x > 3.0x must fallback to spatial");
     // 设备不支持时域放大 → 安全回退空间放大
-    CHECK(nvn_fx_temporal_decide(NULL, 0, 1.5, 3.0) == 0, "no temporal support must fallback to spatial");
-    // 显式关闭时域 → 空间放大
-    CHECK(nvn_fx_temporal_decide("0", 1, 1.5, 3.0) == 0, "env=0 forces spatial");
-    CHECK(nvn_fx_temporal_decide("1", 1, 1.5, 3.0) == 1, "env=1 enables temporal");
+    CHECK(nvn_fx_temporal_decide("1", 0, 1.5, 3.0) == 0, "no temporal support must fallback to spatial");
 }
 
 static void test_output_resolution(void) {

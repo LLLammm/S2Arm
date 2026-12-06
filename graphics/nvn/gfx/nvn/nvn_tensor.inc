@@ -32,7 +32,7 @@ static int tensor_standin_decide(const char *e) { return !(e && *e == '0'); }   
 static int tensor_standin_enabled(void) {
     if (g_tensor_standin_on < 0) { const char *e = getenv("DM_NVN_TENSOR_STANDIN");
         g_tensor_standin_on = tensor_standin_decide(e);
-        MLOG("张量核网络顶替：%s（DM_NVN_TENSOR_STANDIN %s）", g_tensor_standin_on ? "开，出口层优先用 MetalFX 时域放大写输出图（DM_NVN_TENSOR_TEMPORAL=0 回退空间）" : "关（诊断）：出口层不顶替，输出图不写", e && *e ? e : "未设"); }
+        MLOG("张量核网络顶替：%s（DM_NVN_TENSOR_STANDIN %s）", g_tensor_standin_on ? "开，出口层默认用 MetalFX 空间放大写输出图（DM_NVN_TENSOR_TEMPORAL=1 启用时域）" : "关（诊断）：出口层不顶替，输出图不写", e && *e ? e : "未设"); }
     return g_tensor_standin_on;
 }
 static NvDlss *g_tensor_fx[4];

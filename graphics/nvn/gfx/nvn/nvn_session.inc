@@ -79,6 +79,11 @@ static int session_wait_backend(void) {
         dispatch_async(g_feedback_q, ^{ dispatch_semaphore_signal(done); });
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return -ETIMEDOUT;
     }
+    if (g_land_q) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(g_land_q, ^{ dispatch_semaphore_signal(done); });
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return -ETIMEDOUT;
+    }
     return 0;
 }
 static void session_resource_release(void *v) {

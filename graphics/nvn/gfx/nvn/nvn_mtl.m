@@ -6497,11 +6497,51 @@ static void alias_wb_drain(int wait) {
 //   content is not landed twice, and the host-write notice (dm_guest_write_prepare) marks the pages written for any other object already uploaded from them (re-uploaded at
 //   its next use). Writes in the submission still being recorded cannot be waited for here: those runs stay as before (zero in a GPU texture's fill).
 // DM_NVN_GPU_LAND=0 turns it off (A/B only)
-static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b, g_land_unreadable_b;
+static uint64_t g_land_calls, g_land_ns, g_land_left_b, g_land_unreadable_b;
+static _Atomic uint64_t g_land_tex, g_land_b;
 static int g_land_off = -1;   // DM_NVN_GPU_LAND=0 (read once); a test may set it around a negative control
 typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; } land_e;
+typedef struct { alias_key k; size_t sz; } land_wb_item;
 static int land_cmp(const void *a, const void *b) { uint64_t x = ((const land_e *)a)->wf, y = ((const land_e *)b)->wf; return x < y ? 1 : x > y ? -1 : 0; }   // latest write first
 static const char *g_land_why = "before an upload";   // the log line's reason: before an upload (gpu_land's callers) / after its writes completed (gpu_land_eager)
+static dispatch_queue_t g_land_q;   // 串行后台 CPU 写回队列（仅做 nvn_swizzle + 客体内存 memcpy，零 Metal 调用；按需 gpu_land 与会话销毁前排空）
+static _Atomic uint32_t g_land_bg_pending;
+static int g_land_eager_mode;
+static void gpu_land_bg_drain(void) {
+    if (!g_land_q || !atomic_load_explicit(&g_land_bg_pending, memory_order_acquire)) return;
+    dispatch_sync(g_land_q, ^{});
+}
+static uint64_t gpu_land_writeback_items(const land_wb_item *items, uint32_t n, id<MTLBuffer> buf, uint64_t gen0, uint64_t serial) {
+    size_t o2 = 0; uint64_t landed = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        alias_key k = items[i].k;
+        nvn_texlayout TL; nvn_tex_layout(&k.d, &TL); unsigned nl = k.d.levels ? k.d.levels : 1, layers = TL.layers ? TL.layers : 1;
+        pthread_mutex_lock(&g_wb_mu);
+        const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
+        uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
+        if (tmp) {
+            uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, TL.size, &runs, &sb), swz = 1;
+            // 读游戏内存走安全拷、写回只落整段可读的过期字节（12-05 D-G6MA 电车 GO iPad：游戏把窗口里一页改成不可访问（--- / 最大 rwx，这款一局解除物理映射 7.9 万次），
+            //   原先整段 memcpy 读它，提交线程 SIGBUS 在 gpu_land_eager。同 tex_src 一族 #b5a081 / #a4a895 / #f83b30：宿主读客体存储前先按当前权限判可读）
+            if (nr) { safe_copy(tmp, dst, TL.size); size_t o3 = o2;
+                for (unsigned ly = 0; ly < layers && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
+                    uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+                    nvn_deswizzle_geom(&k.d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
+                    if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
+                    o3 += (size_t)rb * rows * slices; }
+                for (int r = 0; swz && r < nr; r++) { uint64_t a = runs[2 * r], e = runs[2 * r + 1];
+                    if (!span_readable(dst + a, e - a)) {   // 游戏已不让访问的那段：不落（落了也没人读），记数、首次报红
+                        g_land_unreadable_b += e - a; static int once; if (!once++) MLOG("【红】 GPU content to land: guest bytes %p +%llu of ser=%llu are not accessible now (the game unmapped or protected them): not landed there", (void *)(dst + a), (unsigned long long)(e - a), (unsigned long long)serial);
+                        continue; }
+                    dm_guest_write_prepare(dst + a, e - a); memcpy(dst + a, tmp + a, e - a); gpw_clear((uint64_t)(uintptr_t)dst + a, e - a); landed += e - a; } }
+            free(runs); free(tmp);
+        }
+        pthread_mutex_unlock(&g_wb_mu);
+        o2 += items[i].sz;
+    }
+    if (landed) { atomic_fetch_add_explicit(&g_land_tex, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_land_b, landed, memory_order_relaxed); }
+    return landed;
+}
 static void gpu_land(const tex_t *t) {
     if (g_land_off < 0) { const char *e = getenv("DM_NVN_GPU_LAND"); g_land_off = e && atoi(e) == 0; }
     int off = g_land_off;
@@ -6509,6 +6549,7 @@ static void gpu_land(const tex_t *t) {
     //   the game never reads them as data (Splatoon 3, 10-28: a lighting volume over such storage is zeroed instead, tex_init_fill); those stale runs stay zero as before
     if (off || !t->mem || !t->pool || !t->L.size || (t->pool->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(t->pool)) return;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
+    if (!g_land_eager_mode) gpu_land_bg_drain();
     { uint64_t *r0 = NULL, b0 = 0; int n0 = gpw_stale(t->mem, t->L.size, &r0, &b0); free(r0); if (!n0) return; }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
@@ -6554,44 +6595,42 @@ static void gpu_land(const tex_t *t) {
         [b endEncoding]; DM_BLOCK_BEGIN(); ok = cb_run(cb); DM_BLOCK_END();
     } else ok = 0;
     t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    size_t o2 = 0; uint64_t landed = 0;
+    uint64_t landed = 0;
+    land_wb_item *wb = ok ? malloc((size_t)n * sizeof *wb) : NULL;
     for (uint32_t i = 0; i < n; i++) {
-        alias_key k = L[i].k; id mt = CFBridgingRelease(L[i].o); (void)mt;
-        if (ok) {
-            nvn_texlayout TL; nvn_tex_layout(&k.d, &TL); unsigned nl = k.d.levels ? k.d.levels : 1, layers = TL.layers ? TL.layers : 1;
-            pthread_mutex_lock(&g_wb_mu);
-            const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
-            uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
-            if (tmp) {
-                uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, TL.size, &runs, &sb), swz = 1;
-                // 读游戏内存走安全拷、写回只落整段可读的过期字节（12-05 D-G6MA 电车 GO iPad：游戏把窗口里一页改成不可访问（--- / 最大 rwx，这款一局解除物理映射 7.9 万次），
-                //   原先整段 memcpy 读它，提交线程 SIGBUS 在 gpu_land_eager。同 tex_src 一族 #b5a081 / #a4a895 / #f83b30：宿主读客体存储前先按当前权限判可读）
-                if (nr) { safe_copy(tmp, dst, TL.size); size_t o3 = o2;
-                    for (unsigned ly = 0; ly < layers && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
-                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
-                        nvn_deswizzle_geom(&k.d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
-                        if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
-                        o3 += (size_t)rb * rows * slices; }
-                    for (int r = 0; swz && r < nr; r++) { uint64_t a = runs[2 * r], e = runs[2 * r + 1];
-                        if (!span_readable(dst + a, e - a)) {   // 游戏已不让访问的那段：不落（落了也没人读），记数、首次报红
-                            g_land_unreadable_b += e - a; static int once; if (!once++) MLOG("【红】 GPU content to land: guest bytes %p +%llu of ser=%llu are not accessible now (the game unmapped or protected them): not landed there", (void *)(dst + a), (unsigned long long)(e - a), (unsigned long long)t->serial);
-                            continue; }
-                        dm_guest_write_prepare(dst + a, e - a); memcpy(dst + a, tmp + a, e - a); gpw_clear((uint64_t)(uintptr_t)dst + a, e - a); landed += e - a; } }
-                free(runs); free(tmp);
-            }
-            pthread_mutex_unlock(&g_wb_mu);
-        }
-        o2 += L[i].sz;
+        if (wb) wb[i] = (land_wb_item){L[i].k, L[i].sz};
+        id mt = CFBridgingRelease(L[i].o); (void)mt;
     }
     free(L);
-    if (landed) { g_land_tex++; g_land_b += landed; }
+    if (ok && wb) {
+        if (g_land_eager_mode) {
+            if (!g_land_q) g_land_q = dispatch_queue_create("s2a.nvn.gpu_land", DISPATCH_QUEUE_SERIAL);
+            uint64_t serial = t->serial;
+            atomic_fetch_add_explicit(&g_land_bg_pending, 1, memory_order_release);
+            dispatch_async(g_land_q, ^{
+                @autoreleasepool {
+                    gpu_land_writeback_items(wb, n, buf, gen0, serial);
+                    free(wb);
+                }
+                atomic_fetch_sub_explicit(&g_land_bg_pending, 1, memory_order_release);
+            });
+        } else {
+            landed = gpu_land_writeback_items(wb, n, buf, gen0, t->serial);
+            free(wb);
+        }
+    } else if (wb) {
+        free(wb);
+    }
     uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_land_ns += t3 - t0;
-    uint64_t *r1 = NULL, left = 0; gpw_stale(t->mem, t->L.size, &r1, &left); free(r1); g_land_left_b += left;   // stale bytes no known GPU texture covered (or a write still being recorded)
+    uint64_t left = 0;
+    if (!g_land_eager_mode) {
+        uint64_t *r1 = NULL; gpw_stale(t->mem, t->L.size, &r1, &left); free(r1); g_land_left_b += left;   // stale bytes no known GPU texture covered (or a write still being recorded)
+    }
     // the first 256 calls and every call over 2 ms get their line (frame number and the stall it adds to that frame, to set against frames.tsv): wait for the writers' last write / read back / lay out and write the guest bytes
     uint64_t c = g_land_calls; if (c <= 256 || !(c & (c - 1)) || t3 - t0 > 2000000) MLOG("GPU content landed in guest memory %s: ser=%llu %ux%u format %#x, %u GPU texture(s) over its window, %llu bytes landed, %llu stale bytes left, frame %llu, "
         "%.2f ms (wait %.2f, read back %.2f, write %.2f) (%llu calls, %llu MB, %.1f ms on the submit thread so far)",
         g_land_why, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, n, (unsigned long long)landed, (unsigned long long)left, (unsigned long long)atomic_load(&g_cur_frame),
-        (t3 - t0) / 1e6, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, (unsigned long long)c, (unsigned long long)(g_land_b >> 20), g_land_ns / 1e6);
+        (t3 - t0) / 1e6, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, (unsigned long long)c, (unsigned long long)(atomic_load_explicit(&g_land_b, memory_order_relaxed) >> 20), g_land_ns / 1e6);
 }
 // GPU-written content the game reads with the CPU, no texture uploading from that memory (12-02 0100F2C0115B6000 grass, D-8D8D, after gpu_land): on the Switch the GPU's
 //   rendering is in the memory as soon as the work is done, and the game reads it with the CPU (the grass streaming copies tiles out of rendered storage); gpu_land only
@@ -6605,13 +6644,14 @@ static void gpu_land(const tex_t *t) {
 static nvn_hmap g_eager_at = {.klen = sizeof(alias_key)};   // key → 1 + the frame it was last landed eagerly (under g_smu)
 static uint64_t g_eager_frames, g_eager_tex, g_eager_b0;
 static int g_eager_off = -1;   // DM_NVN_LAND_EAGER=0 (read once); a test may set it around a negative control
-enum { EAGER_EVERY = 30, EAGER_PRUNE = 600, EAGER_PER_FRAME = 1 };
+enum { EAGER_EVERY = 120, EAGER_PRUNE = 600, EAGER_PER_FRAME = 1 };
 static void gpu_land_eager(void) {
     if (g_eager_off < 0) { const char *e = getenv("DM_NVN_LAND_EAGER"); g_eager_off = e && atoi(e) == 0; }
     if (g_eager_off || !on_sub_thread()) return;
     static uint64_t last = UINT64_MAX; uint64_t f = atomic_load(&g_cur_frame); if (f == last) return; last = f; g_eager_frames++;
-    static uint32_t per_frame = 0;
+    static uint32_t per_frame = 0, eager_every = 0;
     if (!per_frame) { const char *e = getenv("DM_NVN_LAND_EAGER_PER_FRAME"); int v = e && *e ? atoi(e) : EAGER_PER_FRAME; per_frame = v > 0 ? (uint32_t)v : 1u; }
+    if (!eager_every) { const char *e = getenv("DM_NVN_LAND_EAGER_EVERY"); int v = e && *e ? atoi(e) : EAGER_EVERY; eager_every = v > 0 ? (uint32_t)v : EAGER_EVERY; }
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
     alias_key *ks = NULL; uint32_t n = 0, cap = 0;
     pthread_mutex_lock(&g_smu);
@@ -6619,8 +6659,8 @@ static void gpu_land_eager(void) {
         void *v = g_alias_wrote.vals[i]; if (!v || (uint64_t)(uintptr_t)v > done) continue;   // never written / last write not completed yet
         const alias_key *k = (const alias_key *)(g_alias_wrote.keys + (size_t)i * g_alias_wrote.klen);
         uint64_t at = (uint64_t)(uintptr_t)nvn_hm_get(&g_eager_at, k);
-        if (at && f + 1 - at < EAGER_EVERY) continue;
-        // #2583 分帧限流：每帧最多同步落 EAGER_PER_FRAME 张，剩余项不写 g_eager_at、下一帧自动接续（不跨队列异步提交、不留后台 Metal 命令）
+        if (at && f + 1 - at < eager_every) continue;
+        // #2583 分帧限流 + 后台纯 CPU 写回：首次写完立即落盘，持续重绘目标按 eager_every 间隔落盘且 CPU swizzle 移出提交线程
         if (n == cap) { uint32_t nc = cap ? 2 * cap : 4; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
         ks[n++] = *k; nvn_hm_put(&g_eager_at, k, (void *)(uintptr_t)(f + 1));
     }
@@ -6634,17 +6674,18 @@ static void gpu_land_eager(void) {
         free(dk);
     }
     pthread_mutex_unlock(&g_smu);
-    uint64_t b0 = g_land_b; g_land_why = "after its writes completed";
+    uint64_t b0 = atomic_load_explicit(&g_land_b, memory_order_relaxed); g_land_why = "after its writes completed"; g_land_eager_mode = 1;
     for (uint32_t i = 0; i < n; i++) {
         pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p || !p->mem) continue;
         tex_t t; memset(&t, 0, sizeof t); t.d = ks[i].d; t.pool = p; t.off = ks[i].off; nvn_tex_layout(&t.d, &t.L); t.mem = p->mem + ks[i].off;
         if (!t.L.size || t.off < 0 || (uint64_t)t.off + t.L.size > p->size) continue;
         gpu_land(&t); g_eager_tex++;
     }
-    g_land_why = "before an upload"; free(ks);
-    g_eager_b0 += g_land_b - b0;
+    g_land_eager_mode = 0; g_land_why = "before an upload"; free(ks);
+    uint64_t b1 = atomic_load_explicit(&g_land_b, memory_order_relaxed);
+    g_eager_b0 += b1 >= b0 ? b1 - b0 : 0;
     if (g_eager_frames <= 4 || !(g_eager_frames & (g_eager_frames - 1))) MLOG("GPU content landed after its writes completed: frame %llu, %u texture(s) checked, %llu bytes landed (%llu frames, %llu checks, %llu MB so far)",
-        (unsigned long long)f, n, (unsigned long long)(g_land_b - b0), (unsigned long long)g_eager_frames, (unsigned long long)g_eager_tex, (unsigned long long)(g_eager_b0 >> 20));
+        (unsigned long long)f, n, (unsigned long long)(b1 >= b0 ? b1 - b0 : 0), (unsigned long long)g_eager_frames, (unsigned long long)g_eager_tex, (unsigned long long)(g_eager_b0 >> 20));
 }
 static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;
