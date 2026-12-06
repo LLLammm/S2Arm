@@ -970,7 +970,8 @@ static void ixc_prewarm(void); static void tensor_sq_prewarm(void);   // Switch 
 // 起局时的出图方式（mtl_init 首局、nvn_be_begin_session 每局开头共用同一判法，11-15：每局开头原先只按 DM_PRESENT_LINK 设、缺省 1，
 //   补帧开着也起显示链——进程内重启 / 切游戏后补帧任务与显示链同时取画布，CAMetalLayerInvalidOperation 闪退，#ee56e7 / #1155 的另一条入口）。
 //   0 = 出图线程自己取画布、1 = 60 Hz 显示链、2 = 高刷显示链
-static int g_link_base = 1;   // 不算补帧时的出图方式（环境 DM_PRESENT_LINK，缺省 1）：补帧这局 / 这一帧不补时回到它（fi_link_follow、fi_off）
+static int g_link_base = 1;   // 不算补帧时的出图方式（环境 DM_PRESENT_LINK，60 Hz 屏缺省 1，120 Hz ProMotion 屏缺省 2）：补帧这局 / 这一帧不补时回到它（fi_link_follow、fi_off）
+static int g_link_explicit_2; // 1 = 环境显式设了 DM_PRESENT_LINK=2（社区高帧率补丁）：补帧逻辑不接管显示链
 // Metal 性能浮层开着没有、从哪认出来的（NULL = 没开）：见 present_link_from_env 里 #1523 那段
 static const char *metal_hud_source(void) {
     const char *e = getenv("MTL_HUD_ENABLED"); if (e && !strcmp(e, "1")) return "环境变量 MTL_HUD_ENABLED";
@@ -980,14 +981,28 @@ static const char *metal_hud_source(void) {
 }
 static int present_link_from_env(void) {
     const char *link = getenv("DM_PRESENT_LINK");
-    int v = link ? atoi(link) : 1; if (v < 0 || v > 2) v = 1;
-    g_link_base = v;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
-    // 出图补帧走出图线程自己取画布，一开始就不建显示链接。例外：社区帧率补丁已要了 120 Hz 显示链（DM_PRESENT_LINK=2，runtime/src/cpatch.c fps_link）——
+    int v = 1;
+    g_link_explicit_2 = 0;
+    if (link) {
+        v = atoi(link); if (v < 0 || v > 2) v = 1;
+        if (v == 2) g_link_explicit_2 = 1;
+    } else {
+#if TARGET_OS_IPHONE
+        int scr_hz = nvn_be_display_hz();
+        if (scr_hz >= 120) {
+            v = 2;
+            static int said_120;
+            if (!said_120++) MLOG("display link: %d Hz ProMotion screen detected, defaulting to 120 Hz link (mode 2; 60 fps paces at 2 ticks = 16.67 ms, late frames present at 25.0 ms instead of halving to 33.3 ms; DM_PRESENT_LINK=1 restores 60 Hz)", scr_hz);
+        }
+#endif
+    }
+    g_link_base = v;   // 1 = 60 Hz display link; 2 = 120 Hz display link (step=2 keeps 60 fps exact, late 17-24 ms frames land at 25.0 ms instead of 33.3 ms)
+    // 出图补帧走出图线程自己取画布，一开始就不建显示链接。例外：社区帧率补丁显式要了 120 Hz 显示链（DM_PRESENT_LINK=2，g_link_explicit_2）——
     //   补丁开着时补帧每帧让路（fi_wanted），走原出图路径；这里再清成 0，原路径就没有显示链、只能按固定 60 Hz 出，120 档被锁在 60
     //   （11-15 iPhone 实机一款 120 帧补丁的游戏局内：补帧开 60.0 帧、DM_PRESENT_FI=0 120.0 帧）
     //   Metal 3 不补帧（nvn_present_fi.inc fi_wanted），显示链照建（审计 P1-188：原先在知道是不是 Metal 3 之前就清成 0，Metal 3 的局既没补帧也没显示链）——
     //   所以 mtl_init 要先定后端再调本函数
-    { const char *fi = getenv("DM_PRESENT_FI"); if (fi && !strcmp(fi, "1") && v != 2 && !g_m3) v = 0; }
+    { const char *fi = getenv("DM_PRESENT_FI"); if (fi && !strcmp(fi, "1") && !g_link_explicit_2 && !g_m3) v = 0; }
     // Metal 性能浮层 + 显示链在老 macOS 上闪退（D-G4ZD / #1490，macOS 15.7.9 两局开局 1～3 帧 abort）：系统的 libMTLHud 换掉
     //   CAMetalDisplayLinkUpdate 的 drawable 取值，把这个更新对象当 CAMetalLayer 交给浮层初始化，发 -device 不认 → ObjC 异常。
     //   macOS 27.2 上同样开浮层 + 显示链（本机最小程序，libMTLHud 已加载）跑 120 帧不崩，苹果已修；中间哪一版修的没核，按 27 以下都避开。

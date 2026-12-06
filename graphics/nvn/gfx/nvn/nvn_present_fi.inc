@@ -55,7 +55,7 @@ __attribute__((visibility("default"))) void s2a_fi_set_live(int on) { atomic_sto
 //   原出图路径照旧有显示链。补丁要的 120 Hz 链（2）归补丁管（runtime/src/cpatch.c fps_link），这里不动。切换由 link_sync 每帧对齐，
 //   显示链挂图层前等经典出图与在途补帧都交完（g_link_owns_layer，#ee56e7）
 static void fi_link_follow(int fi) {
-    if (g_dm_present_link == 2) return;
+    if (g_link_explicit_2) return;
     int want = fi ? 0 : g_link_base;
     if (g_dm_present_link != want) { MLOG("present frame interpolation: display link %s", want ? "back on (not interpolating)" : "off (interpolating)"); g_dm_present_link = want; }
 }
