@@ -26,10 +26,14 @@ validation for each final build and device.
 
 This README records the implemented bring-up and its verification scope.
 
-Android community patches follow the same policy as Apple: only internal packs
-built with `S2A_COMMUNITY_PATCHES=1` carry `modules/cpatch.tsv`; without
-`S2A_CPATCH_ON` each patch uses the table's default, `S2A_CPATCH_ON=<ids>` enables
-only those ids and `none` disables all.
+Android community patches follow the same policy as Apple: the export job calls
+`patches.prepare` (target `android`, same mobile filter as iOS) and every patch
+found for the build enters `modules/cpatch.tsv` unless the S-grade option is
+unchecked (`S2A_CPATCH=none`); without `S2A_CPATCH_ON` each patch uses the
+table's default, `S2A_CPATCH_ON=<ids>` enables only those ids and `none`
+disables all. The runtime feeds the real screen aspect to the patch module at
+load, decides "patch first" from the same table read through the APK source,
+and the presenter stretches the picture to the patch's aspect.
 
 The game library's More panel shows "Community patches…" when the selected
 game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
@@ -185,12 +189,12 @@ This is a submission rate, not the screen refresh rate or GPU completion rate.
 The overlay is one line, `NN FPS · X.X GB` (Chinese UI: `NN 帧 · X.X GB`), the same
 wording as the iOS / Mac brief overlay (`s2a_hud_brief`, `runtime/src/hud.c`;
 strings verbatim from `S2A_UI_HUD_BRIEF(_EN)`). The frame count is rounded to a
-whole number. Memory is this process's PSS: a background thread (`PssSampler`)
-reads the `Pss:` line of `/proc/self/smaps_rollup` every 5 seconds while the
-overlay is on and the game is in the foreground, and the overlay shows the
-latest reading. PSS, not RSS: the guest memory is one memfd backing mapped
-several times in this process (guest view + host alias), which RSS counts once
-per mapping (#528 item 15). A part that has no reading shows `—`, never 0:
+whole number. Every five seconds in the foreground, the overlay adds anonymous resident memory
+(`RssAnon` in KiB from `/proc/self/status`) and the guest memfd's allocated
+bytes (`st_blocks × 512`). Shared aliases count once. Sparse holes consume no
+blocks, and larger backing pages count at their allocated size. Allocated blocks
+can include swapped pages. File-backed RSS and separate GPU/dma-buf allocations
+are outside this estimate. If either input is unavailable the overlay shows `—`;
 the first sample and a paused/stopping session show `— FPS · —`; a valid sample
 with no new submissions shows `0 FPS · …`. Memory does not include driver-side
 GPU allocations accounted outside the process mappings.
@@ -741,8 +745,10 @@ All of it is listed in one index.
   and the shared address-requirement collector; the Python backend needs the
   pinned Capstone/LZ4 modules. Android defaults are `spin=0`, `sdk_addr_cut=1`;
   explicit `S2A_REWRITE_SPIN` / `S2A_SDK_ADDR_CUT` settings are preserved.
-  Incomplete output, wrong target/ABI, rewrite gaps and nonzero `LOAD_BIAS`
-  are rejected before replacing an old package. The v2 address table is bound
+  Incomplete output, wrong target/ABI, rewrite gaps and an invalid `LOAD_BIAS`
+  are rejected before replacing an old package. A module whose data shares the
+  last text page carries `LOAD_BIAS` (as on Apple): the mapper places
+  `base + DATA_OFF` on a 16 KiB host page, so that page stays writable. The v2 address table is bound
   to the original NSO/NPDM and indexed beside both `exefs/main.npdm` and
   `modules/main.npdm`; changing it changes `contentRoot`.
   This is a development/test adapter for the unified Android target: the

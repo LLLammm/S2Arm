@@ -3065,6 +3065,12 @@ UPDATE_NEEDS_SOURCE = "这款的着色器库这次没能重编：游戏库里重
 UPDATE_MAC_BUSY = "这款在这台 Mac 上正在运行，Mac 版的着色器库这次没更新：退出游戏后再点一次「更新这款」。"
 UPDATE_NEEDS_REPACK = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_REPACK_NO_SOURCE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。"
+# 同四句的导出 / 推送版（refresh_local 不在游戏页时）：那里没有「重新出包」「重新添加原件…」按钮，不叫玩家点它们，指去游戏页点「更新这款」
+#   （游戏页按作业结果给建议句 + 按钮；只缺原料的款要先在游戏页更新一次才出「重新出包」，所以统一指「更新这款」）
+UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
+UPDATE_NEEDS_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
+UPDATE_NEEDS_REPACK_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
+UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
 SHELL_INSTALL_FIRST = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
 SHELL_UPDATE_FIRST = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
 
@@ -3529,7 +3535,7 @@ def forget_gone_shell(c, key, rec, apps):
         return rec
     new = {k: v for k, v in rec.items() if k != "shellId"}
     if len(apps) == 1:
-        new.update(externalBundleId=apps[0]["bundleId"], externalAt=time.time())
+        new.update(externalBundleId=apps[0]["bundleId"], externalAt=time.time(), externalAppVersion=apps[0].get("version"))
     layout.save_device(c, key, new)
     trace(c, f"设备记录：这台电脑装的 S2Arm（{own}）已不在手机上，去掉壳号 {rec.get('shellId')}；手机上的 S2Arm：{[a['bundleId'] for a in apps]}")  # 非玩家句
     return new
@@ -3658,19 +3664,24 @@ def sources_present(c, gid):
     return False
 
 
-def refresh_local(c, gid):
+def refresh_local(c, gid, game_page=False):
     """把这款在电脑上的 iPhone 程序与着色器库补到本版（「更新这款」updateGame 与推到设备前共用，调用方拿着这款的程序锁）：
     着色器链变了只重编这款的着色器库（游戏库里的 game.img / 借 Mac 版），不重出整款；按本版改写器重核程序。
-    做不齐照实给黄字 update_incomplete（11-21：原先静默跳过，「建议更新」点了还在）：没原料重编不了 / 宿主约定号变了要整款重出"""
+    做不齐照实给黄字 update_incomplete（11-21：原先静默跳过，「建议更新」点了还在）：没原料重编不了 / 宿主约定号变了要整款重出。
+    game_page = 从游戏页「更新这款」来（那里有「重新出包」「重新添加原件…」按钮）；导出 / 推送没有这两颗按钮，黄字改指去游戏页"""
     import host_update, sgrade_bf
     from rewrite_refresh import refresh_ios
+    repack_line, repack_no_source, shader_repack, shader_no_source = (
+        (UPDATE_NEEDS_REPACK, UPDATE_NEEDS_REPACK_NO_SOURCE, UPDATE_NEEDS_REPACK_SOURCE, UPDATE_NEEDS_SOURCE) if game_page else
+        (UPDATE_NEEDS_REPACK_ELSEWHERE, UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE, UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE, UPDATE_NEEDS_SOURCE_ELSEWHERE))
     # 要整款重出时：原件在 → facts.action = repack（前端接着从原件整款重出）；原件不在 → relinkSource（先找回原件，找回后前端同样接着重出）。
+    #   facts.why 说为什么要重出：hostAbi = 运行环境的约定变了；shaderSource = 着色器库要重编、游戏库里的原料不在（前端按它出那一句建议）。
     #   一次作业只给一条要重出的黄字（约定号变了与着色器链没原料同时出现时，重出一次两样都解决）
     repack = (layout.program_info(c, gid) or {}).get("hostAbi", 1) != host_update.HOST_ABI
     if repack:   # 约定号变了：换库 / 刷程序消不掉这条原因
         have = sources_present(c, gid)
-        c.diagnostic(UPDATE_NEEDS_REPACK if have else UPDATE_NEEDS_REPACK_NO_SOURCE, code="update_incomplete", severity="warning",
-                     facts={"action": "repack" if have else "relinkSource"})
+        c.diagnostic(repack_line if have else repack_no_source, code="update_incomplete", severity="warning",
+                     facts={"action": "repack" if have else "relinkSource", "why": "hostAbi"})
     rechain = sgrade_bf.rechain_ios(c, gid)
     if rechain in ("no_source", "no_tools"):
         trace(c, f"{gid} 着色器链更新了，这次没重编着色器库（原因见上一行；「建议更新」照旧提示）")  # 非玩家句
@@ -3679,9 +3690,9 @@ def refresh_local(c, gid):
         elif repack:
             pass   # 上面已给要整款重出的那条：重出会连着色器库一起出新的
         elif sources_present(c, gid):
-            c.diagnostic(UPDATE_NEEDS_REPACK_SOURCE, code="update_incomplete", severity="warning", facts={"action": "repack"})
+            c.diagnostic(shader_repack, code="update_incomplete", severity="warning", facts={"action": "repack", "why": "shaderSource"})
         else:
-            c.diagnostic(UPDATE_NEEDS_SOURCE, code="update_incomplete", severity="warning", facts={"action": "relinkSource"})
+            c.diagnostic(shader_no_source, code="update_incomplete", severity="warning", facts={"action": "relinkSource", "why": "shaderSource"})
     refresh_ios(c, [gid])
 
 
@@ -3694,7 +3705,7 @@ def update_game(c):
     ios_pack(c, gid)
     c.begin("更新这款的 iPhone 程序与着色器库", 1, 2)
     with packer.program_locks(c, [gid]):
-        refresh_local(c, gid)
+        refresh_local(c, gid, game_page=True)
     c.begin("更新这款的 Mac 着色器库", 2, 2)
     update_mac_lib(c, gid)
     return dict(gameId=gid, reasons=host_update.game_reasons(c, gid))
@@ -4155,7 +4166,10 @@ def install_shell(c, ph, steps=True):
                               **({"expires": ph.info["expires"]} if ph.info.get("expires") else {}))) if "free" in ph.info else {}
     # 换了签名方式后第一次装（Mac 从 Xcode 钥匙串换到 plumesign、证书 ↔ Apple ID）：结果带 signerSwitched，完成页写「这一次要重新装一下」，只这一次
     now = signer_kind(c, ph)
-    layout.save_device(c, ph.key, dict(rec, shellId=sid, bundleId=ph.bid or rec.get("bundleId", ""), at=time.time(), signer=now, **signed))
+    import cheats
+    # appVersion：这次装上的 S2Arm 版本（= 本启动器发版号，同 cheats.app_version）：诊断包按它写手机端 App 版本（library.phone_apps，12-05 D-TK48 定不了因缺的就是它）
+    layout.save_device(c, ph.key, dict(rec, shellId=sid, bundleId=ph.bid or rec.get("bundleId", ""), at=time.time(), signer=now,
+                                       appVersion=cheats.app_version(c) or None, **signed))
     packer.commit_phone_ipa(c, ipa, sid)
     deliver_identity(c, ph)   # 证书签名用户：装 App 时同时把证书交给 App，以后手机上自己签游戏（交过了跳过、交不出不挡）
     return dict(updated=True, outputPath=str(layout.phone_ipa(c)), bundleId=ph.bid, games=[], toShell=sid,

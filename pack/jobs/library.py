@@ -2143,6 +2143,11 @@ def catalog(c):
     import install
     import sgrade
     sq = sgrade.queue_status(c)   # S 级升级队列（排队只在作业层一套）：每款 sgradeState / sgradeProgress，顶层 sgradeBatch
+    import android_export
+    try:
+        android_shared = android_export.shared_inputs(c)   # 安卓状态各款共用的出包版本 / 引擎身份：读一次
+    except Exception:
+        android_shared = None
     for game in cat["games"]:
         game["missing"] = requirements(c, game)
         game["requirementDiagnostics"] = [c.describe_failure(error) for error in requirement_errors(c, game)]
@@ -2159,6 +2164,8 @@ def catalog(c):
         game["needsPreparation"] = not game["ready"] or manifest.get("inputIdentity") != input_identity(game)
         game["iphoneReady"] = iphone_ready(c, game["id"])
         game["iphoneExportable"] = game["iphoneReady"] and iphone_img(c, game["id"])   # 「导出自签包」能直接导出（单一 IMG 资源包）；旧格式要先重出
+        game["android"] = android_export.catalog_status(c, game, android_shared)   # 出过的安卓两件套（<库>/Android/<程序号>/）与要不要重出（update 原因码）
+        game["androidReady"] = game["android"] is not None
         import sgrade
         st = sgrade.upgrade_state(c, game["id"])   # S 级优化单款升级（11-17 起玩家手动点）：在跑 → 界面画进度、禁开始；标记在但作业不在 → 「升级未完成，点 S 级优化继续」
         game["sgradeUpgrading"], game["sgradeIncomplete"] = st == "upgrading", st == "incomplete"
@@ -3017,6 +3024,7 @@ SPACE_PARTS = (
     ("mac", "Mac 运行版本", "下次在 Mac 上玩之前会重新准备"),
     ("ipa", "已出好的 iPhone 包", "只删资源包：手机上已装的不受影响，以后更新 S2Arm 也照样带上这款；要装到别的手机或重新推资源时再出一次包"),
     ("selfsign", "自签导出的游戏文件", "「S2Arm 自签导出」文件夹里这款的 .img：手机上已导入的不受影响；要再装到手机时重新「导出自签包」"),
+    ("android", "已出好的安卓包", "游戏库 Android 文件夹里这款的两个文件：手机上已导入的不受影响；要再装到手机时重新出安卓包"),
 )
 SPACE_KEPT = ("saves", "logs")
 
@@ -3060,6 +3068,7 @@ def space_parts(c, gid):
         "saves": layout.save_entries(gdir) if gdir else [],   # 只报不删（SPACE_KEPT）；存档类唯一来源 layout.save_entries
         "logs": [out / "logs"],
         "selfsign": selfsign_imgs(c, gid),
+        "android": [c.library / "Android" / gid],   # 安卓两件套的交付文件夹（android_export：<游戏库>/Android/<程序号>/，含 .android_export.json）
     }
     return {k: [p for p in v if p.exists() or p.is_symlink()] for k, v in parts.items()}
 
@@ -3162,7 +3171,7 @@ def space_survey(c):
     for g in games:
         c.check()
         parts = space_parts(c, g["id"])
-        shown = [(k, t, r) for k, t, r in SPACE_PARTS if k not in ("legacy", "selfsign") or parts[k]]   # 没有旧版残留 / 没自签导出过这款就不显示
+        shown = [(k, t, r) for k, t, r in SPACE_PARTS if k not in ("legacy", "selfsign", "android") or parts[k]]   # 没有旧版残留 / 没自签导出 / 没出过安卓包就不显示
         combos = freeable({k: parts[k] for k, _, _ in shown})
         # 每行是「只删这一项」腾出的字节；几项共用的克隆块只在都勾上时算进合计（combos），sharedBytes = 全勾比各项单删相加多出的部分
         rows.append(dict(gameId=g["id"], name=game_custom(c, g["id"])["name"] or g.get("name") or g["id"],
@@ -3192,7 +3201,7 @@ def space_free(c):
         freed, done = combos[space_key(want)], []
         for k in [k for k, _, _ in SPACE_PARTS if k in want]:
             for p in parts[k]:
-                root = c.work_root if p.is_relative_to(c.work_root) else c.library if k == "selfsign" or p == wire_shaders(c, gid) else layout.root_of(c, gid)
+                root = c.work_root if p.is_relative_to(c.work_root) else c.library if k in ("selfsign", "android") or p == wire_shaders(c, gid) else layout.root_of(c, gid)
                 _rm(c, root, p)
             done.append(dict(id=k, bytes=combos[k]))
         sizes.refresh(c, gid)
@@ -3394,6 +3403,51 @@ def signing_status():
         return signing_summary()
     except Exception as error:
         return {"error": type(error).__name__}
+
+
+PHONE_APP_FIELDS = ("appVersion", "shellId", "bundleId", "externalBundleId", "externalAppVersion")
+
+
+def phone_apps(c, adb_timeout=5):
+    """诊断包 manifest.json 的 phone_apps：每台手机上 S2Arm App 的版本（12-05 D-TK48：Windows 推完马力欧惊奇黑屏，包里只有电脑这一侧，
+    看不出手机上 App 是 0.7.0 还是 0.7.1，定不了因）。
+      ios：这台电脑的设备记录（layout.devices，装 App / 推游戏时写），按序号列，不写设备键（UDID）、不写手机名：
+           appVersion = 这台电脑装上的 S2Arm 版本（install_shell 记）；别的工具装的记 externalBundleId / externalAppVersion（推送时列出的）；
+           installedAt = 签名装机时刻、kind = iPhone / iPad。旧记录没有 appVersion 就没有这一项，只剩壳号
+      android：现查连着的手机（只用已有的 adb，不下载；安卓出包关着就不查）：机型、状态，已授权的读通用 App 的 versionName / versionCode 原值
+               （android_export.app_version）。列设备、每台读版本各限 adb_timeout 秒（诊断上传总时限 90 秒）。没有 adb / 列不出 → {"error": …}，不挡诊断包"""
+    ios = []
+    for i, (_, rec) in enumerate(layout.devices(c), 1):
+        if not isinstance(rec, dict):
+            continue
+        signed = rec.get("signed") if isinstance(rec.get("signed"), dict) else {}
+        row = dict(index=i, **{k: rec[k] for k in PHONE_APP_FIELDS if rec.get(k)})
+        if isinstance(signed.get("at"), (int, float)):
+            row["installedAt"] = int(signed["at"])
+        if signed.get("deviceKind"):
+            row["kind"] = signed["deviceKind"]
+        ios.append(row)
+    try:
+        import android_export
+        # S2A_DIAG_PHONES=0 不查安卓手机：作业层单测缺省关（tests/jobcase.py），诊断打包不碰门禁机真的 adb / 手机（12-05：门禁机 adb 现查拖过上传时限单测的 1.5 秒）
+        probe = android_export.enabled() and os.environ.get("S2A_DIAG_PHONES", "1") != "0"
+        adb = android_export.find_adb() if probe else None
+        if not android_export.enabled():
+            android = {"error": "安卓出包关着"}  # 非玩家句
+        elif not probe:
+            android = {"error": "S2A_DIAG_PHONES=0，不查"}  # 非玩家句
+        elif adb is None:
+            android = {"error": "这台电脑上没有 adb"}  # 非玩家句
+        else:
+            android = []
+            for i, d in enumerate(android_export.list_devices(adb, timeout=adb_timeout), 1):
+                row = dict(index=i, state=d.get("state"), model=d.get("model") or None)
+                if d.get("state") == "device":
+                    row["versionName"], row["versionCode"] = android_export.app_version(adb, d["serial"], timeout=adb_timeout)
+                android.append(row)
+    except (Failure, OSError, ValueError, subprocess.SubprocessError) as e:
+        android = {"error": f"列不出安卓手机（{type(e).__name__}）"}  # 非玩家句
+    return dict(ios=ios, android=android)
 
 
 def diagnostics(c):
@@ -3871,6 +3925,8 @@ def diagnostics(c):
                     if fits(member, len(data.encode()) // 3 + 64):
                         archive.writestr(member, data)
                 manifest["windows_diag"] = extra["summary"]
+                step = "读手机上 S2Arm 的版本"  # 非玩家句
+                manifest["phone_apps"] = phone_apps(c)
                 manifest = redact_fields(manifest)
                 # 玩家在「故障报修」里写的一句「发生了什么」（选填，11-13 维护者）：原样放进 manifest.json 的 note（iOS ios/diag.m 同字段）；
                 #   收件服务去控制字符、截 200 字后存进元数据，取件把它放在定位卡最上面。是玩家自己要交的原话，不过脱敏、不设必填

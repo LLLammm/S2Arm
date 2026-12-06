@@ -911,11 +911,30 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         }
         return 1;
     }
-    // 存储缓冲：只认「NVN 存储槽」这一种来源（反射里的 nvnSlot）。地址来自 UBO 内 SbDescriptor / c1 段的要逐笔读
-    // 常量缓冲内容，首版还没接，准确报红而不是猜槽位。
+    // 存储缓冲：NVN 存储槽（反射里的 nvnSlot）。
     if (b->kind == 1 && b->storage_kind == 1 && b->storage_slot >= 0 && b->storage_slot < 16) {
         e->cls = NVN_GPU_RES_SSBO;
         e->src_kind = NVN_RB_SBUFP;
+        e->src_reg = (uint16_t)b->storage_slot;
+        if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
+        return 1;
+    }
+    // 存储缓冲的地址放在用户常量缓冲里（与计算阶段同一来源，build_compute 的 map 2 / map 3）：
+    //   storage_kind 2 = UBO 槽 uboSlot 内 uboOffset 处的 8 字节 guest 裸指针（回放 NVN_RB_UBOA，逐笔读指针）；
+    //   storage_kind 3 = uboPtr 指向的 UBO 槽本体当存储缓冲（回放 NVN_RB_UBOP）。
+    //   读指针失败 / 可写来源长度未知时由回放逐笔具名跳过（rp_draw.c uboa_snapshot），这里不猜槽位。
+    if (b->kind == 1 && b->storage_kind == 2 && b->storage_slot >= 0 && b->storage_slot < 16 &&
+        b->storage_cb_offset >= 0 && !(b->storage_cb_offset & 3)) {
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_UBOA;
+        e->src_reg = (uint16_t)b->storage_slot;
+        e->src_off = (uint32_t)b->storage_cb_offset;
+        if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
+        return 1;
+    }
+    if (b->kind == 1 && b->storage_kind == 3 && b->storage_slot >= 0 && b->storage_slot < 16) {
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_UBOP;
         e->src_reg = (uint16_t)b->storage_slot;
         if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
         return 1;
@@ -1159,7 +1178,9 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 12656, "rp_prog inline layout grew");
+// 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
+//   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13432, "rp_prog inline layout grew");
 static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_source_entry_view views[RP_PROG_STAGES], uint32_t stages,
                            const uint8_t identity[32], int lib) {
     struct entry *e = calloc(1, sizeof *e);

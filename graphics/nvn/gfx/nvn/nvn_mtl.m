@@ -6497,7 +6497,7 @@ static void alias_wb_drain(int wait) {
 //   content is not landed twice, and the host-write notice (dm_guest_write_prepare) marks the pages written for any other object already uploaded from them (re-uploaded at
 //   its next use). Writes in the submission still being recorded cannot be waited for here: those runs stay as before (zero in a GPU texture's fill).
 // DM_NVN_GPU_LAND=0 turns it off (A/B only)
-static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b;
+static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b, g_land_unreadable_b;
 static int g_land_off = -1;   // DM_NVN_GPU_LAND=0 (read once); a test may set it around a negative control
 typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; } land_e;
 static int land_cmp(const void *a, const void *b) { uint64_t x = ((const land_e *)a)->wf, y = ((const land_e *)b)->wf; return x < y ? 1 : x > y ? -1 : 0; }   // latest write first
@@ -6564,13 +6564,18 @@ static void gpu_land(const tex_t *t) {
             uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
             if (tmp) {
                 uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, TL.size, &runs, &sb), swz = 1;
-                if (nr) { memcpy(tmp, dst, TL.size); size_t o3 = o2;
+                // 读游戏内存走安全拷、写回只落整段可读的过期字节（12-05 D-G6MA 电车 GO iPad：游戏把窗口里一页改成不可访问（--- / 最大 rwx，这款一局解除物理映射 7.9 万次），
+                //   原先整段 memcpy 读它，提交线程 SIGBUS 在 gpu_land_eager。同 tex_src 一族 #b5a081 / #a4a895 / #f83b30：宿主读客体存储前先按当前权限判可读）
+                if (nr) { safe_copy(tmp, dst, TL.size); size_t o3 = o2;
                     for (unsigned ly = 0; ly < layers && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
                         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
                         nvn_deswizzle_geom(&k.d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
                         if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
                         o3 += (size_t)rb * rows * slices; }
                     for (int r = 0; swz && r < nr; r++) { uint64_t a = runs[2 * r], e = runs[2 * r + 1];
+                        if (!span_readable(dst + a, e - a)) {   // 游戏已不让访问的那段：不落（落了也没人读），记数、首次报红
+                            g_land_unreadable_b += e - a; static int once; if (!once++) MLOG("【红】 GPU content to land: guest bytes %p +%llu of ser=%llu are not accessible now (the game unmapped or protected them): not landed there", (void *)(dst + a), (unsigned long long)(e - a), (unsigned long long)t->serial);
+                            continue; }
                         dm_guest_write_prepare(dst + a, e - a); memcpy(dst + a, tmp + a, e - a); gpw_clear((uint64_t)(uintptr_t)dst + a, e - a); landed += e - a; } }
                 free(runs); free(tmp);
             }
@@ -7059,8 +7064,29 @@ static void carry_rect(void *u, unsigned level, unsigned layer, uint32_t x, uint
     enc_b_copy_texture(blit(), c->from, d3 ? 0 : layer, level, MTLOriginMake(x, y, 0), MTLSizeMake(w, h, z), c->to, d3 ? 0 : layer, level, MTLOriginMake(x, y, 0));
     pkg_gpu_wrote(c->t, level, d3 ? 0 : layer, 1, x, y, w, h); c->rects++;
 }
-static uint64_t g_carry_tex, g_carry_rects;
-static void carry_gpu(const tex_t *t, id<MTLTexture> to, id<MTLTexture> from, const uint64_t *runs, int n, uint64_t bytes) {
+static uint64_t g_carry_tex, g_carry_rects, g_carry_scaled;
+static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int mirror);
+// The old host texture is the same texture at another storage size (internal resolution S2A_RES_SCALE / widen: storage ≠ the game's size, D-W6RA: 1.5× a 800x450 target is
+//   1200x675): every level / layer is drawn back to the game's size into a scratch of the new texture's shape (linear, as the readback copy_t2b), the rectangles are carried
+//   from that. nil = another shape in any other way, or the draw could not be made (copy_t2t_draw's reason)
+static id<MTLTexture> carry_rescaled(id<MTLTexture> to, id<MTLTexture> from) {
+    if (from.pixelFormat != to.pixelFormat || from.depth != to.depth || from.arrayLength != to.arrayLength || from.mipmapLevelCount != to.mipmapLevelCount
+        || from.textureType != to.textureType || from.sampleCount != to.sampleCount || to.textureType == MTLTextureType3D) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = to.textureType; d.pixelFormat = to.pixelFormat; d.width = to.width; d.height = to.height; d.arrayLength = to.arrayLength;
+    d.mipmapLevelCount = to.mipmapLevelCount; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> mid = [g_dev newTextureWithDescriptor:d]; if (!mid) return nil;
+    res_add(mid); defer_obj_release(mid);
+    NSUInteger nz = to.textureType == MTLTextureTypeCube ? 6 : to.textureType == MTLTextureTypeCubeArray ? to.arrayLength * 6 : to.arrayLength;
+    for (unsigned l = 0; l < to.mipmapLevelCount; l++) {
+        NVNcopyRegion sr = {0, 0, 0, (int)MAX(from.width >> l, 1u), (int)MAX(from.height >> l, 1u), 1}, dr = {0, 0, 0, (int)MAX(to.width >> l, 1u), (int)MAX(to.height >> l, 1u), 1};
+        for (unsigned z = 0; z < nz; z++) if (!copy_t2t_draw(from, mid, l, z, l, z, &sr, &dr, 1, 0)) return nil;
+    }
+    return mid;
+}
+static void carry_gpu(const tex_t *t, id<MTLTexture> to, id<MTLTexture> old, const uint64_t *runs, int n, uint64_t bytes) {
+    id<MTLTexture> mid = old.width != to.width || old.height != to.height ? carry_rescaled(to, old) : nil, from = mid ? mid : old;   // (参数不能改：本文件参数由调用方持有)
+    if (mid) g_carry_scaled++;
     if (from.pixelFormat != to.pixelFormat || from.width != to.width || from.height != to.height || from.depth != to.depth || from.arrayLength != to.arrayLength
         || from.mipmapLevelCount != to.mipmapLevelCount || from.textureType != to.textureType || from.sampleCount != to.sampleCount) {
         RED_ONCE(166, "texture ser=%llu turned packaged: its old host texture has another shape (format %lu → %lu, %lux%lu → %lux%lu, levels %lu → %lu), the %llu bytes the GPU wrote are not carried over",
@@ -7071,8 +7097,8 @@ static void carry_gpu(const tex_t *t, id<MTLTexture> to, id<MTLTexture> from, co
     carry_ctx c = {t, from, to, 0};
     for (int i = 0; i < n; i++) tex_bytes_gobs(t, runs[2 * i], runs[2 * i + 1], carry_rect, &c);
     uint64_t k = ++g_carry_tex; g_carry_rects += c.rects;
-    if (k <= 4 || !(k & (k - 1))) MLOG("texture ser=%llu %ux%ux%u format %#x levels %u turned packaged after GPU writes: %llu bytes (%llu rectangles) taken from its old host texture, the rest uploaded from guest memory (%llu textures, %llu rectangles so far)",
-                                       (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)bytes, (unsigned long long)c.rects, (unsigned long long)k, (unsigned long long)g_carry_rects);
+    if (k <= 4 || !(k & (k - 1))) MLOG("texture ser=%llu %ux%ux%u format %#x levels %u turned packaged after GPU writes: %llu bytes (%llu rectangles) taken from its old host texture, the rest uploaded from guest memory (%llu textures, %llu rectangles so far; %llu textures drawn back from a resized storage first)",
+                                       (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)bytes, (unsigned long long)c.rects, (unsigned long long)k, (unsigned long long)g_carry_rects, (unsigned long long)g_carry_scaled);
 }
 static id<MTLTexture> tex_mtl_(const tex_t *ct);
 // NVN formats whose Metal format is the other one of an sRGB / linear pair (g_pfv_srgb) of a format's Metal format: up to 4, zero-terminated (an RGBA8 texture has RGBA8_SRGB and RGBX8_SRGB)
@@ -7878,6 +7904,11 @@ void nvn_be_tex_release(tex_t *t) {
         if (t->d.target != NVN_TEXTURE_TARGET_BUFFER) g_ser_gen++;
         pthread_mutex_unlock(&g_smu);
         mtl_vc_drop(t->serial);   //   (pkg_sparse_clean) instead of reading what its old mapping held (t_nvn_tex_finalize remap: 73, read 255); the texture itself stays
+        // S2Arm widen: its render-target registration goes as at any finalize (after the next submission replays), not with the pool hold. 12-05 D-G632: a game that
+        //   re-initializes its transient targets every frame and registers each into a new texture pool ID kept every old serial pool-held, so the widen table grew with
+        //   the pool (6116 held, IDs up to 11520) and was full by submit 1000; later targets stopped being widened and the picture alternated 720 / 840 high.
+        //   If replay samples the old serial by its ID, the sampling path registers it again for that submission (widen_glue.inc wd_frag_tex: wider storage than declared)
+        wd_release(t->serial);
         t->serial = 0;
         return;
     }   // 即时存档的「序号 → 对象地址」表跟着删：原先只增不删，随游玩时长涨，存档时逐项查可读（每项一次系统调用）越来越慢
@@ -9109,7 +9140,7 @@ static void shmap_load_once(void) {
     uint8_t tensor, tensor_log;   // HMMA: 1 = spatial stand-in, 2 = none, 3 = native SIMD-group matrix ABI 1; 0 = not checked
     uint16_t tensor_sq;   // S2Arm 11-05: such a shader's HMUL2 Rd, Ra, |Ra| (nvn2_hsq_count): its output is the signed square of what it reads plus the network's residual, the stand-in squares its input (nvn_tensor.inc)
     uint16_t tensor_srgb;   // HSETP2 Rd, Ra, 0.04045 (nvn2_srgb_count): its output is the sRGB decode (to linear) of what it reads plus the network's residual, the stand-in decodes its input (nvn_tensor.inc)
-    id<MTLLibrary> at_lib; NSString *at_main, *at_u; NSMutableDictionary<NSNumber *, id<MTLFunction>> *at_fns; NSMutableArray *pb_specs; uint8_t has_atms, fout_fc; uint8_t pb_av, pb_av_done, pb_bad, pb_stav;   // gap families 34 / 37: a fragment main0 declaring S2A_AT / S2A_MSOFF (Dsh.cs FsAlphaMs): its library and entry names, specialized per (u, at, msoff, output types) on demand (fs_atms_fn); fout_fc: main0 also declares S2A_FU / S2A_FS (Dsh.cs FsFout), its output types are constants too
+    id<MTLLibrary> at_lib; NSString *at_main, *at_u; NSMutableDictionary<NSNumber *, id<MTLFunction>> *at_fns; NSMutableArray *pb_specs; uint8_t has_atms, fout_fc, nd_fc; uint8_t pb_av, pb_av_done, pb_bad, pb_stav;   // gap families 34 / 37: a fragment main0 declaring S2A_AT / S2A_MSOFF (Dsh.cs FsAlphaMs): its library and entry names, specialized per (u, at, msoff, output types) on demand (fs_atms_fn); fout_fc: main0 also declares S2A_FU / S2A_FS (Dsh.cs FsFout), its output types are constants too
     NSMutableDictionary<NSNumber *, id> *advb;   // NVN advanced-blend variants (nvn_advblend.inc) by mode: @[library, its main0's constants] ready / @0 being made / NSNull failed (g_atfn_lock)
     int load_depth_zero;   // captured with the identity, also used by its layer variant
     uint8_t u_mask;   // S2Arm gap 2 A: the colour outputs fn_u returns as uint, bit n = color(n) (json u_mask; dmsh_build.py fs_uint turns only the integer-bit writers)
@@ -9640,6 +9671,8 @@ static NSString *fnn(NvShader *o, NSString *entry) { return o->fnpfx.length && e
 // #2253：函数的混合状态常量（#1369，gal_colorround.h GAL_PBST_FC0）按编号认、按编号设，不按名字：成批合编的库里常量名可能带键的命名空间（n<键>::s2a_pbr<n>_c；
 //   0.7.0 的合编没把这两行提到全局），按名字认不出就不特化，片元按方程 0 / 系数 0 混合，画面成块全黑。编号是两端共用的契约，名字随合编写法变。
 //   返回 bit n = 输出 n 的 RGB 状态常量（编号 GAL_PBST_FC0 + 2n，uint）声明了；A 那个（+ 2n + 1）与它同一行生成、成对
+// 常量按编号认（不按名字：成批合编里没提到全局的常量名会带键命名空间前缀 n<键>::，按裸名找不到、设不上——0.7.0 黑块 #2253 的成因）
+static int fc_has_index(NSDictionary<NSString *, MTLFunctionConstant *> *fc, NSUInteger idx) { for (MTLFunctionConstant *c in fc.allValues) if (c.index == idx) return 1; return 0; }
 static uint8_t pb_st_avail(NSDictionary<NSString *, MTLFunctionConstant *> *fc) {
     uint8_t st = 0;
     for (MTLFunctionConstant *c in fc.allValues) { NSUInteger x = c.index;
@@ -9651,7 +9684,7 @@ static int sh_fn_constants(NvShader *o, id<MTLLibrary> lib, NSString *main, NSSt
     uint8_t av = 0, st = pb_st_avail(fc); for (int i = 0; i < 8; i++) if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i);
     o->pb_av = av; o->pb_stav = st; o->pb_av_done = 1;   // fs_pb_avail reads these (the shader is not shared yet); pb_stav: outputs whose blend state is a function constant too (#1369)
     if (!fc.count) return 1;
-    if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; }   // gap families 34 / 37 (fs_atms_fn)
+    if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; o->nd_fc = fc_has_index(fc, 104); }   // gap families 34 / 37 (fs_atms_fn)
     NSError *fe = nil; id<MTLFunction> f = [lib newFunctionWithName:main constantValues:[MTLFunctionConstantValues new] error:&fe];
     if (f) o->fn = f; else { MLOG("【红】 shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); return 0; }
     if (o->fn_u) { f = [lib newFunctionWithName:main_u constantValues:[MTLFunctionConstantValues new] error:&fe]; o->fn_u = f; }
@@ -12305,11 +12338,13 @@ static uint32_t pb_st_rgb(const blend_st *b) { return (uint32_t)b->eq_rgb | (uin
 static uint32_t pb_st_a(const blend_st *b) { return (uint32_t)b->eq_a | (uint32_t)b->src_a << 8 | (uint32_t)b->dst_a << 16 | (uint32_t)(b->adv_premul | (uint32_t)b->adv_overlap << 1) << 24; }
 // 一次特化的身份（fs_pb_fn 建、fs_pb_peek 查）：定长结构按字节比，挂在片元着色器的小表 fs->pb_specs 上（一个着色器通常一两种混合组合）。
 //   fs_pb_peek 每次绘制都走：只能零分配。15df7192e 用字符串键（每次绘制 stringWithFormat + appendFormat + 字典查）：同场景 CPU 0.15 → 0.34 W、性能核 0.07 → 0.53 核（iPhone 实机，暗黑 2）
-typedef struct { uint32_t pb, need, mode; int32_t at, msoff; uint32_t st[8][2]; } pb_spec_key;
+typedef struct { uint32_t pb, need, mode; int32_t at, msoff; uint32_t st[8][2]; uint32_t nd; } pb_spec_key;
 @interface NvPbSpec : NSObject { @public pb_spec_key k; id<MTLFunction> fn; int failed; } @end
 @implementation NvPbSpec @end
-static void fs_pb_key(pb_spec_key *o, const pso_key *k, uint32_t pb, uint32_t need, uint32_t mode, int at, int msoff) {
-    memset(o, 0, sizeof *o); o->pb = pb; o->need = need & 0xffffffu; o->mode = mode; o->at = at; o->msoff = msoff != 0;
+// 片元写深度 / 模板、这一遍没有那种附件（12-05，Dsh.cs ND_DECL）：S2A_ND 位 0 = 没有深度附件、位 1 = 没有模板附件；不写的着色器（nd_fc = 0）恒 0，不多出特化
+static uint32_t pso_nd_bits(const NvShader *fs, const pso_key *k) { return fs && fs->nd_fc ? (k->dfmt ? 0u : 1u) | (k->sfmt ? 0u : 2u) : 0u; }
+static void fs_pb_key(pb_spec_key *o, const pso_key *k, uint32_t pb, uint32_t need, uint32_t mode, int at, int msoff, uint32_t nd) {
+    memset(o, 0, sizeof *o); o->pb = pb; o->need = need & 0xffffffu; o->mode = mode; o->at = at; o->msoff = msoff != 0; o->nd = nd;
     for (int i = 0; i < 8; i++) if (pb >> i & 1) { o->st[i][0] = pb_st_rgb(&k->blend[i]); o->st[i][1] = pb_st_a(&k->blend[i]); }
 }
 static NvPbSpec *fs_pb_find(NvShader *fs, const pb_spec_key *key) {   // 调用方持 g_atfn_lock
@@ -12322,7 +12357,8 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msof
     NSDictionary *afc = nil;
     if (mode && advb_state(fs, mode, &lib, &afc) == ADVB_READY) name = @"main0"; else mode = 0;
     if (!lib || !name) return nil;
-    pb_spec_key key; fs_pb_key(&key, k, pb, need, mode, at, msoff);
+    uint32_t nd = pso_nd_bits(fs, k);
+    pb_spec_key key; fs_pb_key(&key, k, pb, need, mode, at, msoff, nd);
     os_unfair_lock_lock(&g_atfn_lock); NvPbSpec *got = fs_pb_find(fs, &key); id<MTLFunction> f = got ? got->fn : nil; int failed = got && got->failed; os_unfair_lock_unlock(&g_atfn_lock);
     if (got) return failed ? nil : f;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true;
@@ -12336,6 +12372,7 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msof
     if (has_at && at) { int32_t a = at; [cv setConstantValue:&a type:MTLDataTypeInt withName:@"S2A_AT"]; }
     if (has_at && msoff) { bool b = true; [cv setConstantValue:&b type:MTLDataTypeBool withName:@"S2A_MSOFF"]; }
     if (need && has_fu) { uint32_t fu = need & 0xff, fsg = need >> 8; [cv setConstantValue:&fu type:MTLDataTypeUInt withName:@"S2A_FU"]; [cv setConstantValue:&fsg type:MTLDataTypeUInt withName:@"S2A_FS"]; }
+    if (nd && (mode ? fc_has_index(afc, 104) : fs->nd_fc)) [cv setConstantValue:&nd type:MTLDataTypeUInt atIndex:104];   // S2A_ND（Dsh.cs ND_DECL），按编号设
     NSError *e = nil; f = [lib newFunctionWithName:name constantValues:cv error:&e];
     if (!f) { MLOG("【红】 fragment shader %s: specializing programmable blending for targets %#x failed (%s): its pipelines keep Metal's blender", fs->key, pb, e.localizedDescription.UTF8String); fs->pb_bad = 1; }
     NvPbSpec *ne = [NvPbSpec new]; ne->k = key; ne->fn = f; ne->failed = !f;
@@ -12349,7 +12386,7 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msof
 static int fs_pb_peek(NvShader *fs, const pso_key *k, int at, int msoff, uint32_t need, uint32_t pb, uint32_t mode) {
     int adv = mode && advb_state(fs, mode, NULL, NULL) == ADVB_READY;
     if (!adv && !((fs->has_atms ? fs->at_lib : fs->plib) && (fs->has_atms ? fs->at_main : fs->fn.name))) return 0;
-    pb_spec_key key; fs_pb_key(&key, k, pb, need, adv ? mode : 0, at, msoff);
+    pb_spec_key key; fs_pb_key(&key, k, pb, need, adv ? mode : 0, at, msoff, pso_nd_bits(fs, k));   // 同 fs_pb_fn 的键
     os_unfair_lock_lock(&g_atfn_lock); NvPbSpec *e = fs_pb_find(fs, &key); int r = !e ? -1 : e->failed ? 0 : 1; os_unfair_lock_unlock(&g_atfn_lock);
     return r;
 }
@@ -12385,10 +12422,10 @@ static uint16_t pso_color_round_mask(const pso_key *k, NvShader *fs, int merged)
 // S2Arm: the fragment shader's typed-output entry point for this need mask: cached, else loaded from the fallback directory's <key>_t<u>_<s>.metal that an earlier pso_fout_variant wrote (this run or
 // an earlier one: the background prewarm of a recorded pipeline has no guest program to translate from, but the variant is on disk). nil when there is none. Pipelines are built on several threads
 static pthread_mutex_t g_fnt_mu = PTHREAD_MUTEX_INITIALIZER;
-static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need);
+static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need, uint32_t nd);
 static id<MTLFunction> fs_typed_fn(NvShader *fs, uint32_t need) {
     // #427: a library whose main0 takes its output types as function constants (Dsh.cs FsFout) is only specialized: no entry from the package's _ft, no source compile on the device
-    if (fs->fout_fc) return fs_atms_fn(fs, 0, 0, 0, need);
+    if (fs->fout_fc) return fs_atms_fn(fs, 0, 0, 0, need, 0);
     pthread_mutex_lock(&g_fnt_mu);
     id f = fs->fn_t[@(need)];
     if (!f) {   // the library first: the package compiles the variants its pipeline seeds need into <key>_ft (dmsh_build.py ft_finish), so a new chain does not turn them into first-use builds
@@ -12670,15 +12707,17 @@ static int vp_ask(const prog_t *p, NvShader *vs, uint32_t miss) {
 //   (1 NEVER … 7 GEQUAL; not given when 0, the test compiled out) and S2A_MSOFF = sample mask written full. Built once per (u, at, msoff, need) and kept; nil when the shader declares none.
 //   need (#427, pso_fout_need): the output types, given as S2A_FU = bits 0–7 (unsigned integer targets) and S2A_FS = bits 8–16 (signed, bit 8 there = dual-source blending) when main0
 //   declares them (fout_fc, Dsh.cs FsFout); nil for a need on a shader without them (the caller goes the old way: main0_u / _ft / a variant compiled on the device)
-static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need) {
+static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32_t need, uint32_t nd) {
     if (!fs || !fs->has_atms || (u && !fs->at_u) || (need && !fs->fout_fc)) return nil;
-    NSNumber *key = @((uint64_t)need << 16 | (uint64_t)(u << 9 | at << 1 | (msoff != 0)));
+    if (!fs->nd_fc) nd = 0;
+    NSNumber *key = @((uint64_t)need << 16 | (uint64_t)(nd << 10 | u << 9 | at << 1 | (msoff != 0)));
     os_unfair_lock_lock(&g_atfn_lock); id<MTLFunction> f = fs->at_fns[key]; os_unfair_lock_unlock(&g_atfn_lock);
     if (f) return f;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     if (at) { int32_t a = at; [cv setConstantValue:&a type:MTLDataTypeInt withName:@"S2A_AT"]; }
     if (msoff) { bool b = true; [cv setConstantValue:&b type:MTLDataTypeBool withName:@"S2A_MSOFF"]; }
     if (need) { uint32_t fu = need & 0xff, fsg = need >> 8; [cv setConstantValue:&fu type:MTLDataTypeUInt withName:@"S2A_FU"]; [cv setConstantValue:&fsg type:MTLDataTypeUInt withName:@"S2A_FS"]; }
+    if (nd) [cv setConstantValue:&nd type:MTLDataTypeUInt atIndex:104];   // S2A_ND（Dsh.cs ND_DECL）：没有深度 / 模板附件，不写深度 / 模板（pso_nd_bits）；按编号设
     NSError *e = nil; f = [fs->at_lib newFunctionWithName:u ? fs->at_u : fs->at_main constantValues:cv error:&e];
     if (!f) { MLOG("【红】 fragment shader %s: specializing alpha test %d / multisampling off %d / output types %#x failed: %s", fs->key, at, msoff, need, e.localizedDescription.UTF8String); return nil; }
     os_unfair_lock_lock(&g_atfn_lock); if (!fs->at_fns) fs->at_fns = [NSMutableDictionary dictionary]; fs->at_fns[key] = f; os_unfair_lock_unlock(&g_atfn_lock);
@@ -12709,15 +12748,16 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
     uint32_t pb = fs && !fsfn && d.fragmentFunction == fs->fn ? pso_pb_eff(k, fs, merged, 1) : 0;   // one count per pipeline built (prewarm or first use) that wanted the switch and has none
     id<MTLFunction> pbf = pb ? fs_pb_fn(fs, k, k->at, k->msoff, need, pb, advb_mode(k, pb)) : nil;
     if (!pbf) pb = 0;
-    id<MTLFunction> fcf = !pb && need && fs->fout_fc ? fs_atms_fn(fs, 0, k->at, k->msoff, need) : nil;   // #427: output types, alpha test and sample mask in one specialization of main0
+    uint32_t nd = pso_nd_bits(fs, k);   // 片元写深度 / 模板、这一遍没有那种附件：特化掉（否则 Mac 建不出、iPhone 归档拒收）
+    id<MTLFunction> fcf = !pb && need && fs->fout_fc ? fs_atms_fn(fs, 0, k->at, k->msoff, need, nd) : nil;   // #427: output types, alpha test and sample mask in one specialization of main0
     if (pbf) d.fragmentFunction = pbf;
     else if (fcf) d.fragmentFunction = fcf;
     else if (need && fs->fn_u && need == fs->u_mask) d.fragmentFunction = fs->fn_u;   // the integer attachments are exactly the outputs main0_u turns (dmsh_build.py fs_uint u_mask)
     else if (need) { id<MTLFunction> t = fs_typed_fn(fs, need); if (t) d.fragmentFunction = t; }   // S2Arm: mixed float / integer targets, dual-source blending (pso_fout_variant)
     else if (k->fc && fs && d.fragmentFunction == fs->fn) {   // S2Arm #800: the sampler-emulation variant (se_want: never with integer outputs)
         id<MTLFunction> f = se_fn(fs, k->fc); if (f) d.fragmentFunction = f; else MLOG("【红】 fragment shader %s: pipeline keyed for its sampler-emulation variant (bits %d), which is not there: main0", fs->key, k->fc); }
-    if (fs && (k->at || k->msoff) && (d.fragmentFunction == fs->fn || (fs->fn_u && d.fragmentFunction == fs->fn_u))) {   // gap families 34 / 37: main0 / main0_u with the alpha test / full sample mask
-        id<MTLFunction> f = fs_atms_fn(fs, d.fragmentFunction == fs->fn_u, k->at, k->msoff, 0); if (f) d.fragmentFunction = f; }
+    if (fs && (k->at || k->msoff || nd) && (d.fragmentFunction == fs->fn || (fs->fn_u && d.fragmentFunction == fs->fn_u))) {   // gap families 34 / 37: main0 / main0_u with the alpha test / full sample mask (and no depth / stencil output without the attachment)
+        id<MTLFunction> f = fs_atms_fn(fs, d.fragmentFunction == fs->fn_u, k->at, k->msoff, 0, nd); if (f) d.fragmentFunction = f; }
     else if (fs && (k->at || k->msoff) && !fcf && !pbf) RED_ONCE(135, "fragment shader %s: alpha test %d / multisampling off %d on a variant entry point without the constants (typed / sampler-emulation / merged): drawn without them", fs->key, k->at, k->msoff);
     if (vs && vs->layer_out && k->fsfn != GEO_MARK) d.inputPrimitiveTopology = vs->geo_output == 1 ? MTLPrimitiveTopologyClassPoint : vs->geo_output == 6 ? MTLPrimitiveTopologyClassLine : MTLPrimitiveTopologyClassTriangle;
     if (vs && (k->fsfn == TF_MARK || k->fsfn == GEO_MARK)) { d.vertexFunction = k->fsfn == GEO_MARK ? vs->geo_fn : vs->tf_fn; d.fragmentFunction = nil; d.rasterizationEnabled = NO; }   // transform feedback capture (tf_draw)
@@ -24086,6 +24126,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (grab_pending()) grab_present(src, crop, layer.drawableSize, ticket);   // Game picture needed by the whole-window screenshot (the take itself locks again inside the function)
     // PR3d：HDR 窗口（PQ 码值）不出图补帧（nvn_present_fi.inc 同 8 位 sRGB 假设——输入缩拷 / 补出帧画布全 BGRA8Unorm）；SDR 帧照常交给补帧（旁路逐帧判，不碰补帧自己的开关状态）
     int hdr_byp = present_hdr_bypassed(src);
+    {   // 上屏画面尺寸切换计数（满屏周期读数「presented picture size changes」，D-G632：画面在两种尺寸间来回切会让出图补帧反复重建）
+        static NSUInteger pw, ph; NSUInteger cw = crop && (crop[2] || crop[3]) ? (NSUInteger)crop[2] : src.width, ch = crop && (crop[2] || crop[3]) ? (NSUInteger)crop[3] : src.height;
+        if (pw && (cw != pw || ch != ph)) g_wd_pic_changes++;
+        pw = cw; ph = ch; }
     if (!hdr_byp && fi_wanted() && !supplied) { if (@available(macOS 26.0, iOS 26.0, *)) { int fr = fi_frame(src, crop, layer, period, ticket); if (fr >= 0) return fr; } }   // 实验：出图补帧接手这一帧
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
@@ -24805,7 +24849,7 @@ void nvn_be_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_a
 #pragma clang attribute pop
 
 // Metal 原生回放已有 tex_upgrade；共用回放通过可选入口识别支持按需换底的后端。
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 31, "核对 Metal 兼容入口与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Metal 兼容入口与新版 NVN GPU 契约");
 
 // This backend still uses its own PoolArrays implementation; the new cross-platform
 // contract is not connected to Metal replay and must fail explicitly.

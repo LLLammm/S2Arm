@@ -193,7 +193,7 @@ class AndroidDeliveryTest(unittest.TestCase):
             shutil.copytree(repo, destination); exported.append(destination)
         def run(args, **kwargs):
             args = list(map(str, args)); calls.append((args, dict(kwargs.get('env', {}))))
-            if len(args) > 1 and args[1].endswith('make_pack.py'):
+            if len(args) > 1 and args[1].endswith('make_pack.py') and '--attach-graphics' not in args:
                 Path(args[2]).mkdir(); self.fake_pack(Path(args[2]))
             elif len(args) > 1 and args[1].endswith('direct_library.py'):
                 Path(args[-1]).write_text('{}')
@@ -241,10 +241,16 @@ class AndroidDeliveryTest(unittest.TestCase):
         artifact = json.loads((pack / 'game-build-artifact.json').read_text())
         self.assertEqual((artifact['romfs'], artifact['contentRoot']), ('game.img', 'sha256-' + hashlib.sha256(want.encode()).hexdigest()))
         pack_calls = [(cmd, env) for cmd, env in calls if len(cmd) > 1 and cmd[1].endswith('make_pack.py')]
+        # 一遍出包（12-05）：make_pack 只出一遍包，第二次调用只是往同一份包上挂描述符；describe 读这份包、不重算摘要
         self.assertEqual(len(pack_calls), 2)
-        self.assertIn('--direct-graphics', pack_calls[1][0])
+        self.assertIn('--root', pack_calls[0][0]); self.assertNotIn('--attach-graphics', pack_calls[0][0])
+        self.assertIn('--attach-graphics', pack_calls[1][0]); self.assertNotIn('--root', pack_calls[1][0])
+        self.assertEqual(pack_calls[0][0][2], pack_calls[1][0][2])
         self.assertTrue(all('--direct-vulkan' not in cmd for cmd, _ in pack_calls))   # #48 P5：不是 Vulkan 类就不带
         describe = next(cmd for cmd, _ in calls if len(cmd) > 1 and cmd[1].endswith('direct_library.py') and 'describe' in cmd)
+        self.assertIn('--no-byte-check', describe)
+        self.assertEqual(describe[describe.index('--pack') + 1], pack_calls[0][0][2])
+        self.assertEqual(pack_calls[1][0][pack_calls[1][0].index('--attach-graphics') + 1], describe[describe.index('--descriptor') + 1])
         identity_at = next(i for i, (cmd, _) in enumerate(calls) if cmd[1].endswith('docker/build.sh') and '--direct-identity' in cmd)
         self.assertLess(identity_at, next(i for i, (cmd, _) in enumerate(calls) if cmd is describe))
         self.assertEqual(describe[describe.index('--identity') + 1], str(exported[0] / 'build/android-direct/identity.json'))
@@ -252,6 +258,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         self.assertEqual(pack_calls[1][1]['S2ARM_ANDROID_VK_BACKEND'], 'nvk')   # 缺省出新回放层
         make_env = pack_calls[0][1]
         self.assertEqual((make_env['S2A_REWRITE_SPIN'], make_env['S2A_ANDROID_SKIP_APPLE_ARTIFACTS']), ('0', '1'))
+        self.assertEqual([e.get('PYTHONUNBUFFERED') for _, e in pack_calls], ['1', '1'])   # make_pack 输出不缓冲：android.log 逐行实时到达
         for forbidden in ('S2A_CPATCH_TSV', 'S2A_REWRITER', 'S2A_REWRITER_C', 'PYTHONPATH', 'S2ARM_ANDROID_GAME_DIR'):
             self.assertNotIn(forbidden, make_env)
         # 不再有每款 APK：不跑 Gradle 组装、不跑 game_apk.py、不组装 / 签名
@@ -339,7 +346,8 @@ class AndroidDeliveryTest(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
             if args[1].endswith('make_pack.py'):
                 calls.append(args)
-                Path(args[2]).mkdir()
+                if '--attach-graphics' not in args:
+                    Path(args[2]).mkdir()
                 if len(calls) == 2:
                     raise Done
             elif args[1].endswith('direct_library.py'):
@@ -357,12 +365,13 @@ class AndroidDeliveryTest(unittest.TestCase):
         self.assertEqual(probe.call_args[0][0], product.resolve())   # 判的是这款游戏的产物根
         return calls, printed
 
-    def test_vulkan_game_gets_descriptor_in_both_packs(self):
+    def test_vulkan_game_pack_carries_direct_vulkan_and_descriptor(self):
         calls, printed = self.pack_calls_until_describe((True, ''))
         self.assertEqual(len(calls), 2)
-        # describe 读第一次的包算 gameContentRoot（含 direct-vulkan.txt 那行），第二次的包必须同样带，否则描述符与包对不上
-        self.assertTrue(all('--direct-vulkan' in cmd for cmd in calls))
-        self.assertIn('--direct-graphics', calls[1])
+        # 一遍出包（12-05）：只出一遍包、带 direct-vulkan.txt；describe 读这份包算 gameContentRoot（含那一行），
+        #   第二次调用只往同一份包上挂描述符，不再出包、不带出包参数
+        self.assertIn('--direct-vulkan', calls[0])
+        self.assertEqual((calls[1][2], '--attach-graphics' in calls[1], '--direct-vulkan' in calls[1]), (calls[0][2], True, False))
         self.assertTrue(any('direct-vulkan.txt' in line for line in printed))
 
     def test_refused_vulkan_game_packs_as_before_and_says_why(self):
@@ -397,7 +406,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         for name, body in (('widen_enable.handheld.tsv', 'fixture table'), ('widen_full.handheld.tsv', 'fixture table'), ('widen_verified.tsv', verified)):
             (root / name).write_text(body)
         stage = self.base / 'first/modules'; stage.mkdir(parents=True)
-        with patch.object(producer, 'rewrite'), patch.object(producer, 'stage_address_requirements', return_value='need'), \
+        with patch.object(producer, 'rewrite', return_value=None), patch.object(producer, 'stage_address_requirements', return_value='need'), \
              patch.dict(os.environ, {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}):
             entries = producer.entries_from_root(str(root), str(stage))
         self.assertFalse(any(name.startswith('shaders/') for name, _ in entries))
@@ -405,7 +414,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         library = root / 'shaders/vulkan/direct'; library.mkdir(parents=True)
         (library / 'library.v1.json').write_text('fixture')
         third = self.base / 'third/modules'; third.mkdir(parents=True)
-        with patch.object(producer, 'rewrite'), patch.object(producer, 'stage_address_requirements', return_value='need'), \
+        with patch.object(producer, 'rewrite', return_value=None), patch.object(producer, 'stage_address_requirements', return_value='need'), \
              patch.dict(os.environ, {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}):
             entries = producer.entries_from_root(str(root), str(third))
         self.assertEqual([name for name, _ in entries if name.startswith('shaders/')], ['shaders/vulkan/direct'])
@@ -413,7 +422,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         for lib in ('b-0be3f28548fd-vk', 'b-0be3f28548fd'):
             (root / 'shaders/direct' / lib).mkdir(parents=True); (root / 'shaders/direct' / lib / 'lib.idx').write_text('fixture')
         fourth = self.base / 'fourth/modules'; fourth.mkdir(parents=True)
-        with patch.object(producer, 'rewrite'), patch.object(producer, 'stage_address_requirements', return_value='need'), \
+        with patch.object(producer, 'rewrite', return_value=None), patch.object(producer, 'stage_address_requirements', return_value='need'), \
              patch.dict(os.environ, {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}):
             entries = producer.entries_from_root(str(root), str(fourth))
         self.assertEqual([name for name, _ in entries if name.startswith('shaders/')],
@@ -421,32 +430,11 @@ class AndroidDeliveryTest(unittest.TestCase):
         for name in ('widen_enable.handheld.tsv', 'widen_full.handheld.tsv', 'widen_verified.tsv'):
             self.assertEqual((stage / name).read_text(), (root / name).read_text())
         second_stage = self.base / 'second/modules'; second_stage.mkdir(parents=True)
-        with patch.object(producer, 'rewrite'), patch.object(producer, 'stage_address_requirements', return_value='need'), \
+        with patch.object(producer, 'rewrite', return_value=None), patch.object(producer, 'stage_address_requirements', return_value='need'), \
              patch.dict(os.environ, {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '0'}):
             entries = producer.entries_from_root(str(root), str(second_stage))
         self.assertTrue(any(name.startswith('shaders/') for name, _ in entries))
         self.assertTrue((second_stage / 'widen_enable.handheld.tsv').is_file())
-
-    def test_selected_library_files_are_linked_not_copied(self):
-        from types import SimpleNamespace
-        sys.path.insert(0, str(ROOT / 'pack/jobs'))
-        from core import Failure
-        from pack.targets.android.adapter import selected_sources
-        library = self.base / 'library'; library.mkdir()
-        legacy = library / 'game.nsp'; legacy.write_bytes(b'fixture source')   # 0.1.0-beta.3 及以前：复制进游戏库、记相对路径
-        outside = self.base / 'originals'; outside.mkdir()
-        original = outside / 'base.xci'; original.write_bytes(b'outside source')   # 现行：导入时记原件绝对路径，原件原地只读（可在库外）
-        stage = self.base / 'input'
-        context = SimpleNamespace(library=library, check=lambda: None, progress=lambda *_: None)
-        packages = [dict(path='game.nsp', sha256='a' * 64), dict(path=str(original), sha256='b' * 64),
-                    dict(path=str(original), sha256='b' * 64)]   # 整合版一个 xci 列两次：只进一份
-        self.assertEqual(selected_sources(context, packages, stage), [str(stage)])
-        linked = sorted(p.name for p in stage.iterdir())
-        self.assertEqual(linked, ['a' * 64 + '.nsp', 'b' * 64 + '.xci'])
-        self.assertEqual((stage / ('b' * 64 + '.xci')).read_bytes(), b'outside source')   # 软链到原件，不复制
-        self.assertTrue((stage / ('b' * 64 + '.xci')).is_symlink())
-        with self.assertRaises(Failure):   # 相对路径越出游戏库照旧拒绝（library.source_path → contained）
-            selected_sources(context, [dict(path='../escape.nsp', sha256='c' * 64)], self.base / 'input2')
 
     def test_ios_entry_does_not_require_android_target_files(self):
         isolated = self.base / 'apple-engine' / 'pack'

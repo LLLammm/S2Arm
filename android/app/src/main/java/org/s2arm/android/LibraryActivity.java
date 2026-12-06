@@ -38,11 +38,18 @@ public final class LibraryActivity extends Activity {
     static final int PANEL_APP = 0, PANEL_GAME = 1;
     private LinearLayout appSection, gameSection;
     private int panelShown = -1;   // 开着的那一节；-1 = 面板收着
+    // 面板开着时系统返回键先收面板（#2535：原先返回键直接关掉游戏库）；面板收着不登记，返回照系统缺省。
+    //   清单里本页声明 enableOnBackInvokedCallback="true"：不声明时 vivo Android 16（API 36）真机上回调不被询问、返回直接关页（12-05 实测）
+    private final android.window.OnBackInvokedCallback panelBack = this::closePanel;
+    // 面板开着时盖在面板左边的半透明遮罩：点一下收起面板（12-05 维护者：设置抽屉打开后回不去；同时面板顶上有「✕ 关闭」）
+    private android.view.View scrim;
+    private boolean panelBackRegistered;
     private LibraryShelf shelf;
     private FirstRunGuide guide;   // 首次进入游戏库的引导（同 iOS S2ArmGuideView）：看过就是 null
     private CheckBox fpsOverlay;
     private final Set<String> listed = new HashSet<>();
     private final Set<String> imageMissing = new HashSet<>();   // 装过、但 game.img 不见了的款：照常列着，点开说怎么放回
+    private final java.util.Map<String, Integer> unusable = new java.util.HashMap<>();   // 装着、但包起不来的款 → 原因那句（R.string）：照常列着，点开说原因和办法
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final int SAVE_DIAGNOSTICS = 4,
@@ -101,6 +108,10 @@ public final class LibraryActivity extends Activity {
         more.setPadding(pad, pad, pad, pad);
         appSection = new LinearLayout(this); appSection.setOrientation(LinearLayout.VERTICAL);
         gameSection = new LinearLayout(this); gameSection.setOrientation(LinearLayout.VERTICAL);
+        Button closePanel = new Button(this);   // 看得见的关闭：面板顶上第一行
+        closePanel.setText("✕  " + getString(R.string.panel_close));
+        closePanel.setOnClickListener(v -> closePanel());
+        more.addView(closePanel);
         more.addView(appSection); more.addView(gameSection);
         TextView appHeader = new TextView(this); appHeader.setText(R.string.settings_app_section);
         appHeader.setTextColor(0xFFFFFFFF); appHeader.setTextSize(20); appHeader.setPadding(0, 0, 0, pad / 2);
@@ -228,6 +239,11 @@ public final class LibraryActivity extends Activity {
         modsNote.setText(R.string.mods_note); modsNote.setTextColor(0xFFB0B0B0); modsNote.setTextSize(12);
         gameSection.addView(modsNote);
         panelWidth = Math.round(320 * density);
+        scrim = new android.view.View(this);
+        scrim.setBackgroundColor(0x66000000);
+        scrim.setVisibility(android.view.View.GONE);
+        scrim.setOnClickListener(v -> closePanel());
+        root.addView(scrim, new android.widget.FrameLayout.LayoutParams(-1, -1));   // 在面板之前加：盖住面板以外的部分，面板本身照常可点
         root.addView(moreScroll, new android.widget.FrameLayout.LayoutParams(panelWidth, -1, android.view.Gravity.END));   // 在 column 之后加：面板盖在提示和状态行上面
         notice = new LinearLayout(this); notice.setOrientation(LinearLayout.VERTICAL); notice.setVisibility(android.view.View.GONE);
         notice.setPadding(pad, pad / 2, pad, pad / 2); notice.setBackgroundColor(0xE6332A12);
@@ -272,6 +288,7 @@ public final class LibraryActivity extends Activity {
             @Override public void onGameAvailable(String titleId, String name, java.io.File art) { runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 if (imageMissing.remove(titleId)) { shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }   // 放回 / 重导以后恢复成能玩
+                if (unusable.remove(titleId) != null) { names.put(titleId, name); shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }   // 重新出包推过来以后恢复成能玩
                 if (!listed.add(titleId)) return;
                 names.put(titleId, name);
                 shelf.addGame(titleId, name, art);
@@ -282,6 +299,15 @@ public final class LibraryActivity extends Activity {
                 names.put(titleId, name);
                 if (listed.add(titleId) || imageMissing.add(titleId)) shelf.addGame(titleId, name, art);
                 imageMissing.add(titleId);
+                unusable.remove(titleId);
+                shelf.setReady(titleId, false);
+            }); }
+            @Override public void onGameUnusable(String titleId, String name, java.io.File art, int reasonRes) { runOnUiThread(() -> {
+                if (isDestroyed()) return;   // 包起不来也不从库里消失：照常列着、状态点变黄，点开说原因和办法（同 iOS 坏包留在库里）
+                names.put(titleId, name);
+                if (listed.add(titleId) || !unusable.containsKey(titleId)) shelf.addGame(titleId, name, art);
+                unusable.put(titleId, reasonRes);
+                imageMissing.remove(titleId);
                 shelf.setReady(titleId, false);
             }); }
             @Override public void onImportStart(String s2armName, String imgName, long bytes) { runOnUiThread(() -> {
@@ -295,6 +321,9 @@ public final class LibraryActivity extends Activity {
         });
     }
 
+    /** 收起面板（返回键 / 返回手势、面板顶上的「✕ 关闭」、点面板外的遮罩，三处同一个入口）；面板收着时什么都不做 */
+    private void closePanel() { if (panelShown >= 0) togglePanel(panelShown); }
+
     /** 圆钮开面板的一节：再点同一个收起，点另一个换到那一节（面板不收）。游戏设置每次打开都对准正中那款重读。 */
     private void togglePanel(int section) {
         boolean open = panelShown != section;
@@ -302,10 +331,17 @@ public final class LibraryActivity extends Activity {
         appSection.setVisibility(section == PANEL_APP ? android.view.View.VISIBLE : android.view.View.GONE);
         gameSection.setVisibility(section == PANEL_GAME ? android.view.View.VISIBLE : android.view.View.GONE);
         moreScroll.setVisibility(open ? android.view.View.VISIBLE : android.view.View.GONE);
+        scrim.setVisibility(open ? android.view.View.VISIBLE : android.view.View.GONE);
         // 面板开着时提示让出右边：三个按钮都露在面板左边，面板最下面几行也点得到
         noticeParams.setMarginEnd(open ? panelWidth : 0);
         notice.setLayoutParams(noticeParams);
         if (open && section == PANEL_GAME) openMods(shelf.selectedId());
+        if (open != panelBackRegistered) {
+            if (open) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, panelBack);
+            else getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(panelBack);
+            panelBackRegistered = open;
+        }
     }
 
     // ---- 两件套导入（「放这里导入」）----
@@ -659,6 +695,15 @@ public final class LibraryActivity extends Activity {
                 .setMessage(getString(R.string.library_image_missing_text, name, folderShown()))
                 .setPositiveButton(R.string.import_refresh, (d, w) -> refreshImports())
                 .setNegativeButton(R.string.import_dismiss, null)
+                .show();
+            return;
+        }
+        Integer cannot = unusable.get(titleId);
+        if (cannot != null) {   // 包起不来（和 App 版本不配 / 读不了）：不起局，直接说原因和办法（同 iOS 坏包的「How to fix ›」）
+            new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.library_unusable_title)
+                .setMessage(getString(cannot, names.getOrDefault(titleId, titleId)))
+                .setPositiveButton(R.string.import_dismiss, null)
                 .show();
             return;
         }

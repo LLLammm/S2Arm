@@ -52,6 +52,7 @@ Java_org_s2arm_android_NativeBridge_configureDebugEnvironment(JNIEnv *env, jclas
 #endif
 #ifdef S2A_ANDROID_GAME_RUNTIME
 #include "runtime/runtime.h"
+#include "runtime/vm/backing.h"
 #include "runtime/fault/fault.h"
 #include "runtime/tracking/mirror.h"
 #include "loader.h"
@@ -690,9 +691,12 @@ static void release_game_asset(void *context, s2a_loader_blob *blob) {
     if (blob) *blob = {};
 }
 
+extern "C" int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
+
 static void *run_game(void *context) {
     auto *host = static_cast<AndroidHost *>(context);
     pthread_setname_np(pthread_self(), "s2arm-start");
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
     int rc = s2a_android_runtime_run_v2(&host->request);
     host->run_returned.store(true);
     __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "Game runtime returned: %d; ending this process", rc);
@@ -704,6 +708,7 @@ static void *run_game(void *context) {
 static void *stop_game(void *context) {
     auto *host = static_cast<AndroidHost *>(context);
     pthread_setname_np(pthread_self(), "s2arm-stop");
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
     if (host->cooperative_exit.load()) {
         // 正式 Applet Exit 已送达：等客体自己收尾到 nnMain 返回。启动 worker 在客体停稳后
         // 接管 s2a_host_shutdown，这是唯一「客体已停、驱动可以安全清场」的路径。
@@ -1444,6 +1449,14 @@ Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_memoryWarning(JNIEnv *, jclass) {
     s2a_android_dguard_memory_warning();
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_s2arm_android_NativeBridge_guestBackingBytes(JNIEnv *, jclass) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    return plat_backing_allocated_bytes();
+#else
+    return -1;
+#endif
 }
 // #48 P8：PowerStateSampler 每秒推一次（变化时），共用层经 dm_thermal_now / dm_low_power_now 读
 extern "C" JNIEXPORT void JNICALL

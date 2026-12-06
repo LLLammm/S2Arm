@@ -31,6 +31,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "nvn_vk_dirty_spv.h"
 #include "backend_vulkan_dirty_copy_spv.h"
@@ -66,7 +69,7 @@
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 31, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
@@ -670,6 +673,8 @@ struct nvn_gpu_vk {
     uint64_t failed;
     uint64_t last_signal;
     uint64_t *submitted;
+    VkFence fence_pool[16];      // 提交用 VkFence 复用池（持 g_mu），消除高频 vkCreateFence/vkDestroyFence
+    uint32_t fence_pool_n;
     uint32_t nsub, capsub;
     struct vk_segment *qhead, *qtail;
     struct vk_segment *active_segment;   // g_mu：已出队，worker 尚未处理完 Vulkan 等待
@@ -694,6 +699,7 @@ struct nvn_gpu_vk {
     VkPipelineLayout dirty_copy_layout;
     VkPipeline dirty_copy_pipe;
     int dirty_on, dirty_subgroup, dirty_copy_attempted;
+    uint32_t subgroup_stages;   // VkPhysicalDeviceSubgroupProperties.supportedStages（1.0 设备为 0）：不含的阶段，模块里的子组运算按单 lane 改写（nvn_vk_subgroup_stage.h）
     int land_readback;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
     int xfer_general, clear_batch;
@@ -1468,6 +1474,24 @@ static void texmem_drain(VkDevice d) {
     for (uint32_t i = 0; i < g_texmem_n; i++) vkFreeMemory(d, g_texmem[i].m, NULL);
     g_texmem_n = 0; g_texmem_bytes = 0;
     pthread_mutex_unlock(&g_texmem_mu);
+}
+
+// 开关读数统一走 nvn_plat_flag：调试包（S2A_ANDROID_DEBUG_ENV）且 debug.s2a.debug_env=1 时认 debug.s2a.<名>，玩家包只用缺省值（同 plat_nvn.c 调试门）
+static int nvk_opt_flag(const char *prop_suffix, const char *env_name, int dflt) {
+    (void)env_name;
+    return prop_suffix ? (nvn_plat_flag(prop_suffix, dflt) != 0) : dflt;
+}
+
+int nvn_vk_ub_opt_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_ub_opt", "S2A_NVK_UB_OPT", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
 }
 
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
@@ -2461,6 +2485,43 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
 // 三条时间线（回放层上屏处每 5 秒取走，rp_present.c）：调试读数 nvk_diag 的 GPUTIME 位 的段首尾时间戳按窗口累计——GPU 段内纳秒 / 段与段之间空着的纳秒 / 段数
 static _Atomic uint64_t g_gtw[3];
 void nvn_gpu_gputime_win_take(uint64_t out[3]) { for (int i = 0; i < 3; i++) out[i] = atomic_exchange_explicit(&g_gtw[i], 0, memory_order_relaxed); }
+static VkResult fence_acquire(struct nvn_gpu_vk *vk, VkFence *out) {
+    *out = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_mu);
+    if (vk->fence_pool_n > 0) {
+        *out = vk->fence_pool[--vk->fence_pool_n];
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (*out) return VK_SUCCESS;
+    VkFenceCreateInfo fi;
+    memset(&fi, 0, sizeof fi);
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    return vkCreateFence(vk->d, &fi, NULL, out);
+}
+
+static void fence_release(struct nvn_gpu_vk *vk, VkFence f, int recycle) {
+    if (!f) return;
+    if (recycle && !vk->closing && !atomic_load(&vk->device_lost) &&
+        vkResetFences(vk->d, 1, &f) == VK_SUCCESS) {
+        pthread_mutex_lock(&g_mu);
+        if (!vk->closing && vk->fence_pool_n < 16u) {
+            vk->fence_pool[vk->fence_pool_n++] = f;
+            pthread_mutex_unlock(&g_mu);
+            return;
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+    vkDestroyFence(vk->d, f, NULL);
+}
+
+static void fence_pool_drain_locked(struct nvn_gpu_vk *vk) {
+    for (uint32_t i = 0; i < vk->fence_pool_n; i++) {
+        if (vk->fence_pool[i]) vkDestroyFence(vk->d, vk->fence_pool[i], NULL);
+        vk->fence_pool[i] = VK_NULL_HANDLE;
+    }
+    vk->fence_pool_n = 0;
+}
+
 static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     const uint64_t adpf_epoch = s->cmd ? s->cmd->adpf_session : 0;
     const uint64_t adpf_seq = s->cmd ? s->cmd->adpf_seq : 0;
@@ -2611,7 +2672,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         if (published_ns) diag_fence_note(s->signal, DIAG_PUBLISHED, published_ns, 0, 0);
     }
     if (s->diag_trace) diag_end_fence(s->signal);
-    if (s->fence) vkDestroyFence(vk->d, s->fence, NULL);
+    if (s->fence) fence_release(vk, s->fence, !failed && s->executed);
     int embedded = s->embedded;
     finish_cmd(s->cmd, s->executed);
     if (!embedded) free(s);
@@ -3099,12 +3160,21 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     vk_dq_init(g.d);
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
-    if (g.dirty_on && dev->properties.apiVersion >= VK_API_VERSION_1_1) {
+    g.subgroup_stages = 0;
+    if (dev->properties.apiVersion >= VK_API_VERSION_1_1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
         vkGetPhysicalDeviceProperties2(g.phys, &props);
+        g.subgroup_stages = sg.supportedStages;
+        // 定因用（只在调试包生效，玩家包恒 0）：从本机能力里再去掉这些阶段位，在本来支持的设备上也走一遍单 lane 改写、交真驱动编，
+        //   证改写出的模块驱动收、管线建得起来（例：16 = 片元）
+        g.subgroup_stages &= ~(uint32_t)nvn_plat_flag("nvk_subgroup_stage_strip", 0);
+        char line[120];
+        snprintf(line, sizeof line, "子组运算支持的阶段 0x%x（设备报 0x%x）", (unsigned)g.subgroup_stages, (unsigned)sg.supportedStages);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
         const VkSubgroupFeatureFlags ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT;
-        g.dirty_subgroup = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & ops) == ops;
+        if (g.dirty_on)
+            g.dirty_subgroup = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & ops) == ops;
     }
     g.queue = dev->queue;
     if (!g_cv_ready) {
@@ -3206,10 +3276,13 @@ uint32_t nvn_gpu_format_caps(uint32_t nvn_format) {
     if (nvn_vk_format_is_depth(f)) out |= NVN_GPU_FMT_DEPTH;
     if (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) out |= NVN_GPU_FMT_ATOMIC;
     if (o & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) out |= NVN_GPU_FMT_VERTEX;
+    if (!nvn_vk_format_is_depth(f) && (o & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (o & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+        out |= NVN_GPU_FMT_BLIT;   // 同步自 S2Harmony：nvn_gpu_blit 颜色这条路的同一组条件
     if (nvn_vk_format_substituted(nvn_format)) out |= NVN_GPU_FMT_SUBST;   // #398：D24 换 D32 存储
     if (readback_exact(nvn_format)) out |= NVN_GPU_FMT_READBACK;
     if (expand) {
         out |= NVN_GPU_FMT_SUBST;   // 存储被换成展开目标，逐字节拷贝要核心换算
+        out &= ~(uint32_t)NVN_GPU_FMT_BLIT;
         VkFormat sf = nvn_vk_format(nvn_format);
         VkFormatProperties sp;
         memset(&sp, 0, sizeof sp);
@@ -3336,6 +3409,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
     easu_close();
+    pthread_mutex_lock(&g_mu); fence_pool_drain_locked(&g); pthread_mutex_unlock(&g_mu);
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
@@ -4976,6 +5050,7 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 }
 
 #include "nvn_vk_array_query.h"
+#include "nvn_vk_subgroup_stage.h"
 // 数组采样层坐标改写（nvn_vk_array_query.h）的缺省值按设备定：规范要求驱动自己把层号夹到视图的层范围，合规驱动上这段改写结果不变、
 //   只是每次数组采样多一次尺寸查询和一次夹取，所以只对实测需要的驱动缺省开。目前只有华为 Maleoon 一族（vendorID 0x19E5、驱动名以 Maleoon 开头；
 //   实测 Maleoon 920，驱动名 "Maleoon 920"、driverID 9、驱动版本 3104880233）。nvk_array_query 显式设 0 / 1 仍能强制。
@@ -5110,6 +5185,32 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 if (__atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
                     char line[128]; snprintf(line, sizeof line, "array-query stage=%u samples=%u words=%u", (unsigned)s->stage, array_count, array_words);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            }
+        }
+        // 子组运算的阶段（nvn_vk_subgroup_stage.h）：设备 supportedStages 不含本模块的阶段（Adreno 7xx / 8xx 只有片元 + 计算、Maleoon 只有计算）时，
+        //   规范不许在这一阶段用子组运算；发射器与离线库各设备出同一份 SPIR-V（顶点模拟 lane id、SHFL / VOTE），这里按本机能力降成单 lane 语义。
+        //   改写不了的构造：原样交驱动，记红（每阶段首次）。nvk_subgroup_stage=0 可关（只作定因对照）。
+        if (nvn_plat_flag("nvk_subgroup_stage", 1) && ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t sg_words = 0, sg_count = 0;
+            int sg_status = NVK_SG_UNCHANGED;
+            uint32_t *sg_code = nvn_vk_subgroup_stage(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_stages, &sg_words, &sg_count, &sg_status);
+            if (sg_code) {
+                free(array_code);   // 链式改写：数组采样改写的结果已复制进 sg_code
+                array_code = sg_code;
+                ci.pCode = sg_code; ci.codeSize = (size_t)sg_words * 4;
+                static unsigned sg_logs;
+                if (__atomic_fetch_add(&sg_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160]; snprintf(line, sizeof line, "subgroup-stage stage=%u lowered=%u words=%u supported=0x%x",
+                                             (unsigned)s->stage, sg_count, sg_words, (unsigned)g.subgroup_stages);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (sg_status == NVK_SG_UNSUPPORTED) {
+                static unsigned sg_said;
+                if (!(__atomic_fetch_or(&sg_said, 1u << (s->stage & 15), __ATOMIC_RELAXED) & (1u << (s->stage & 15)))) {
+                    char line[200]; snprintf(line, sizeof line, "【红】阶段 %u 的模块用了本机不支持的子组运算、改写不了（supported=0x%x）：原样交驱动",
+                                             (unsigned)s->stage, (unsigned)g.subgroup_stages);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
             }
         }
@@ -10380,6 +10481,11 @@ void nvn_gpu_compute_to_graphics(nvn_gpu_cmd ch) {
 }
 
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch; if (c) c->fb_epoch++; }   // 见 nvn_backend.h 与 feedback_borrow
+// 契约 v31（同步自 S2Harmony）：鸿蒙后端用这两项管反馈快照的沿用期。安卓后端的反馈机制（backend_vulkan_feedback.inc）自己在屏障里处理，
+// 这里不记账；通道中间不收通道交段（返回 0），回放侧 nvk_split_idle_pass 的切分在安卓上不生效。
+void nvn_gpu_barrier_note(nvn_gpu_cmd ch, uint32_t nvn_bits) { (void)ch; (void)nvn_bits; }
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) { (void)ch; return 0; }
+int nvn_gpu_present_keep_last;   // 核心在挂窗口时设（rp_present_set_surface）；安卓后端不留底，只为链接
 void nvn_gpu_barrier(nvn_gpu_cmd ch, uint32_t nvn_bits) {
     (void)nvn_bits;
     struct nvn_gpu_cmd_s *c = ch;
@@ -10847,11 +10953,8 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     // 结束录制并提交。
     VkResult r = vkEndCommandBuffer(c->cb);
     if (r == VK_SUCCESS) {
-        VkFenceCreateInfo fi;
-        memset(&fi, 0, sizeof fi);
-        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkFence fence = VK_NULL_HANDLE;
-        r = vkCreateFence(g.d, &fi, NULL, &fence);
+        r = fence_acquire(&g, &fence);
         if (r == VK_SUCCESS) {
             VkSubmitInfo si;
             memset(&si, 0, sizeof si);
@@ -10886,7 +10989,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             }
             if (r == VK_ERROR_DEVICE_LOST) device_loss_report(&g, s, LOSS_SUBMIT_UNCERTAIN);
             atomic_store(&g.submitting, NULL);
-            vkDestroyFence(g.d, fence, NULL);
+            fence_release(&g, fence, 0);
             err = err ? err : &(nvn_gpu_err){0};
             fail(err, NVN_GPU_E_DEVICE, "vkQueueSubmit 失败");
         } else {

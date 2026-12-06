@@ -188,6 +188,31 @@ for t in ('metal', 'metallib'): sys.stdout.flush(); subprocess.run([os.path.join
                     run.timing.close()
         self.assertNotIn('S2A_METAL_BIN', os.environ, '目录只传给本次编译，不改调用者环境')
 
+    def test_direct_without_library_returns_none(self):
+        """12-05 D-SGRF：没有可抽着色器的款，直连库工具正常退出却不建输出目录 → direct 回 None（按不带直连库出包），
+        不再把不存在的路径交给组工作根建联接（「联接目标不存在」）；建了目录 → 回该目录。期望手写"""
+        repo = self.root / 'repo'
+        script = repo / 'graphics/tools/direct/direct_lib.py'
+        script.parent.mkdir(parents=True)
+        script.write_text('import os, sys\nif os.environ.get("MAKE_LIB") == "1": os.makedirs(sys.argv[2])\n', encoding='utf-8')
+        cur = self.root / 'cur'
+        cur.mkdir()
+        for make, name in (('0', 'none'), ('1', 'built')):
+            env = {k: v for k, v in os.environ.items() if k not in ('S2A_DIRECT_CACHE_ROOT', 'S2A_DIRECT_CACHE')}
+            env['MAKE_LIB'] = make
+            with self.subTest(make=make), patch.dict(os.environ, env, clear=True), patch.object(oneclick_win, 'R', repo), \
+                 patch.object(oneclick_win, 'WIN', False), patch.object(oneclick_win, 'prebuilt', return_value=self.root / 'unused.dll'):
+                run = oneclick_win.Run(self.root / name)
+                try:
+                    got = oneclick_win.direct(run, cur, 'android', 1)
+                    if make == '0':
+                        self.assertIsNone(got)
+                    else:
+                        self.assertEqual(got, run.out / 'direct')
+                        self.assertTrue(got.is_dir())
+                finally:
+                    run.timing.close()
+
     @unittest.skipIf(os.name == 'nt', 'Mac 子进程环境回归仅在 POSIX 宿主运行')
     def test_mac_does_not_export_windows_directory(self):
         repo = self.root / 'mac-repo'
@@ -204,6 +229,26 @@ for t in ('metal', 'metallib'): sys.stdout.flush(); subprocess.run([os.path.join
                 oneclick_win.direct(run, cur, 'mac', 1)
             finally:
                 run.timing.close()
+
+
+class RefreshStep(unittest.TestCase):   # 「准备资源」一步的步序计数（pack/jobs/overall.py ④）：名字同作业层里程碑标签，共几段按阶段清单数
+    def test_name_matches_milestone_label(self):
+        sys.path.insert(0, str(R / 'pack/jobs')); import milestones
+        self.assertEqual(oneclick_win.REFRESH_STEP, dict((m[0], m[1]) for m in milestones.MILESTONES)['refresh'])
+        self.assertEqual(oneclick_win.REFRESH_STEP, milestones.ANDROID_LABELS['refresh'][0])
+
+    def test_units_and_spans(self):
+        # 期望手写：iOS / Mac = 播种 1 + 八个轻阶段 8 = 9；安卓（pack/targets/android/target.json）= 播种 1 + 不在链上的 sysdata、aoc、caps、romfsidx、nacp 5
+        #   + 链上 direct_lib 之前的 direct_profile 1 = 7；直连链关着就不算 direct_profile = 6。每次调用接着上一次的已做完往下报；没设 run.span 不加参数
+        self.assertEqual(oneclick_win.refresh_units('ios'), 9)
+        self.assertEqual(oneclick_win.refresh_units('android'), 7)
+        pkg = oneclick_win.android_package()
+        with patch.object(oneclick_win, 'android_package', return_value=type('P', (), {'refresh_plan': staticmethod(pkg.refresh_plan), 'direct_enabled': staticmethod(lambda: False)})):
+            self.assertEqual(oneclick_win.refresh_units('android'), 6)
+        run = type('Run', (), {})(); run.span = [0, 7]
+        self.assertEqual([oneclick_win.step_span(run, n) for n in (1, 5, 1)],
+                         [['--step-progress', '准备资源,0,7'], ['--step-progress', '准备资源,1,7'], ['--step-progress', '准备资源,6,7']])
+        self.assertEqual(oneclick_win.step_span(type('Run', (), {})(), 1), [])
 
 
 class RmtreeLoud(unittest.TestCase):
@@ -966,9 +1011,15 @@ class AndroidDirect(unittest.TestCase):
         def prebuilt(name): raise Stop(name)
         oneclick_win.prebuilt = prebuilt
         run = oneclick_win.Run(self.t / 'o', None)
-        with contextlib.redirect_stdout(io.StringIO()):
+        ios, android = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(ios):
             self.assertIsNone(self.saved['direct'](run, self.cur, 'ios', 1, 'X'))     # 苹果目标没 Metal：不出库
+        with contextlib.redirect_stdout(android):
             with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
+        # 环境检查里 Metal 只提示、不挡（winenv IPA_ONLY）：出 iPhone 包那一步照样说清缺什么、后果、怎么补；安卓一句都不提
+        self.assertIn('【黄】没找到 Metal 开发工具', ios.getvalue())
+        self.assertIn('装好 Metal 开发工具后重新出包', ios.getvalue())
+        self.assertNotIn('Metal', android.getvalue())
     def test_direct_enabled_reads_target_json(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('pkg_t', R / 'pack/targets/android/package.py'); pkg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pkg)

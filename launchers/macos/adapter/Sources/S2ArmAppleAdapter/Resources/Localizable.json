@@ -5700,10 +5700,6 @@
   "en": "Install"
  },
  {
-  "source": "即将上线，敬请期待",
-  "en": "Coming soon"
- },
- {
   "source": "iPhone / iPad",
   "en": "iPhone / iPad"
  },
@@ -7590,10 +7586,6 @@
  {
   "source": "Impactor（签名装机）",
   "en": "Impactor (signing and install)"
- },
- {
-  "source": "官方Windows Metal编译器",
-  "en": "Official Windows Metal compiler"
  },
  {
   "source": "Apple移动设备支持",
@@ -11292,15 +11284,71 @@
   "en": "This game's shader library couldn't be rebuilt this time: the game files needed to rebuild it are no longer in the library. The original is still there: click \"Rebuild\" to rebuild the whole package from it (takes a while)."
  },
  {
+  "source": "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+  "en": "This game's shader library couldn't be rebuilt this time: the game files needed to rebuild it are no longer in the library. The original is still there: go to this game's page in the library, click \"Update this game\", and follow the prompt there to rebuild the whole package from it (takes a while)."
+ },
+ {
   "source": "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。",
   "en": "This game's shader library couldn't be rebuilt this time: neither the game files needed to rebuild it nor this game's original file are available. Click \"Re-add original…\" to pick this game's original; once it's found, click \"Rebuild\" to rebuild the whole package from it."
+ },
+ {
+  "source": "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+  "en": "This game's shader library couldn't be rebuilt this time: neither the game files needed to rebuild it nor this game's original file are available. Go to this game's page in the library, click \"Update this game\", and follow the prompt there to find this game's original first, then rebuild the whole package from it."
  },
  {
   "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。",
   "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough): the original is still there; click \"Rebuild\" to rebuild the whole package from it (takes a while)."
  },
  {
+  "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+  "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough): the original is still there; go to this game's page in the library, click \"Update this game\", and follow the prompt there to rebuild the whole package from it (takes a while)."
+ },
+ {
   "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。",
   "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough), but its original file is no longer available. Click \"Re-add original…\" to pick this game's original; once it's found, click \"Rebuild\" to rebuild the whole package from it."
+ },
+ {
+  "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+  "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough), but its original file is no longer available. Go to this game's page in the library, click \"Update this game\", and follow the prompt there to find this game's original first, then rebuild the whole package from it."
+ },
+ {
+  "source": "计划中",
+  "en": "Planned"
+ },
+ {
+  "source": "Metal 编译器（出 iPhone / iPad 包用）",
+  "en": "Metal compiler (for iPhone / iPad builds)"
+ },
+ {
+  "source": "已出好的安卓包",
+  "en": "Finished Android build"
+ },
+ {
+  "source": "游戏库 Android 文件夹里这款的两个文件：手机上已导入的不受影响；要再装到手机时重新出安卓包",
+  "en": "This game's two files in the library's Android folder: what's already imported on the phone isn't affected; build for Android again to install on a phone later"
+ },
+ {
+  "source": "打安卓包",
+  "en": "Build Android package"
+ },
+ {
+  "source": "把改写好的游戏程序和资源打成两个文件（.s2arm 和 .img），手机上的 S2Arm 导入就能玩。",
+  "en": "Packs the converted game program and resources into two files (.s2arm and .img) that S2Arm on your phone can import and play."
+ },
+ {
+  "source": "整理 DLC 和宽屏界面布局，同时在后台把游戏代码改写成安卓手机能直接运行的形式。",
+  "en": "Sorts out DLC and the widescreen UI layout, while converting the game code in the background so it runs directly on Android phones."
+ },
+ {
+  "source": "把着色器预先编成安卓手机显卡能用的格式，进游戏时不用现编，减少卡顿。",
+  "en": "Precompiles the shaders into a format Android phone GPUs can use, so the game doesn't compile them while you play and stutters less."
+ },
+ {
+  "source": "推到手机",
+  "en": "Send to phone"
+ },
+ {
+  "source": "把这两个文件传进连着的安卓手机，并打开 S2Arm 导入。",
+  "en": "Copies the two files to the connected Android phone and opens S2Arm to import them."
  }
 ]

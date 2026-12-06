@@ -5,6 +5,7 @@
     <string name="preview_description">安卓宿主除錯建置，尚未接入遊戲執行。</string>
     <string name="native_unavailable">原生宿主無法啟動，詳情見 S2Arm 日誌。</string>
     <string name="import_game">匯入遊戲包…</string>
+    <string name="panel_close">關閉</string>
     <string name="import_save">匯入存檔備份…</string>
     <string name="import_save_select_game">請先選擇要匯入存檔的遊戲。</string>
     <string name="import_save_reading">正在檢查存檔備份…</string>
@@ -332,6 +333,9 @@
     <string name="import_version_mismatch">%1$s：.s2arm 和 .img 是這款遊戲不同版本匯出的（本體或更新不同），請用同一版本匯出的一對。</string>
     <string name="library_image_missing_title">需要遊戲資料</string>
     <string name="library_image_missing_text">%1$s 的遊戲資料（.img）不見了，可能被移走或刪掉了。把電腦上匯出的 %1$s.s2arm 和 %1$s.img 一起放回「%2$s」資料夾，回到這裡會重新匯入。</string>
+    <string name="library_unusable_title">這款遊戲無法啟動</string>
+    <string name="library_unusable_app_text">%1$s 是給別的 App 版本匯出的包，和目前的 App 不相符，無法啟動。請在電腦上用新版啟動器重新匯出，再傳到手機上一次。</string>
+    <string name="library_unusable_broken_text">%1$s 的包讀不了，可能沒傳完或已損壞。請在電腦上重新傳到手機上一次。</string>
     <string name="ingame_settings">設定</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">設定</string>

@@ -304,9 +304,6 @@ static void read_layout_text(module_t *m, struct loader_text *text) {
     if (!android_target) die("%s: 缺 TARGET " S2A_LOADER_TARGET "，不能执行苹果线程槽代码", path);
     if (!android_abi) die("%s: 缺 REWRITE_ABI " S2A_LOADER_ABI, path);
 #endif
-#if (defined(__ANDROID__) || defined(__OHOS__))
-    if (m->load_bias) die("%s: Android mapper does not support nonzero LOAD_BIAS", path);
-#endif
     if (!m->patch_off || (m->key_page_off + m->load_bias) % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1 || m->load_bias % 0x1000 || m->load_bias >= 0x4000)   // 键页按宿主页网格（基址前移 load_bias）对齐
         die("%s: 表头不全（PATCH_OFF / 键页 / 四把键），用 runtime/rewriter 重出", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
@@ -873,7 +870,7 @@ static void adopt_mapping(module_t *m, struct s2a_module *mapped) {
     if (l->patch_off != m->patch_off || l->key_page_off != m->key_page_off ||
         l->key_page_size != m->key_page_size || l->text_end != m->text_end ||
         l->image_size != m->image_size || l->file_image_len != m->file_image_len ||
-        l->patch2_off != m->patch2_off || l->patch2_len != m->patch2_len ||
+        l->patch2_off != m->patch2_off || l->patch2_len != m->patch2_len || l->load_bias != m->load_bias ||
         memcmp(l->key_idx, m->key_idx, sizeof m->key_idx)) {
         s2a_module_unmap(mapped);
         die("%s: 装载期间映射表头发生变化", m->name);
@@ -1335,6 +1332,12 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     if (cpatch_rc != ENOENT && (cpatch_rc || (!cpatch.bytes && cpatch.length))) die("APK 读取 cpatch.tsv 失败 rc=%d", cpatch_rc);
     // 随包金手指原文（同目录装载 s2a_cpatch_load 里的 seed_cheats）：读面不能列目录，按名单 cheat-src.list 放进金手指目录（runtime/src/cpatch.c）
     { void s2a_cheats_seed_source(const struct s2a_loader_source *); s2a_cheats_seed_source(source); }
+    // 补丁优先（widen.c ws_yield）：读面没有模块目录，装模块前按这张表判好本款开没开社区满屏补丁（装宽屏点时就读屏幕宽）；没有这张表 = 没开
+    void s2a_cpatch_ws_source(const void *, size_t);
+    s2a_cpatch_ws_source(cpatch_rc == ENOENT ? NULL : cpatch.bytes, cpatch_rc == ENOENT ? 0 : cpatch.length);
+    // 运行模式（同苹果 host_main.c）：开着只改主机档渲染宽高的社区宽屏补丁 → 主机模式；要在宽屏装表（下面装模块）、服务层、档位梯子读 S2A_DOCKED 之前。
+    //   服务层的起局档位由安卓 runtime.c 装完模块后按同一结论改成主机
+    { int s2a_cpatch_ws_source_needs_docked(void); int s2a_cpatch_docked_follow(int needs); s2a_cpatch_docked_follow(s2a_cpatch_ws_source_needs_docked()); }
     create_keys();
     if (plat_tsd_init()) die("TSD 初始化失败");
     for (int i = 0; i < n; i++) {
