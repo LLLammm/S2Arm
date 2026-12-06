@@ -251,7 +251,7 @@ static UILabel *textLabel(UIFontTextStyle style) {
         LOG("设置页：测试开关 S2A_SETTINGS_SCROLL=language");
         [_left.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:sec] atScrollPosition:UITableViewScrollPositionTop animated:NO];
     }
-    NSUInteger gfx = [_left.groups indexOfObject:@0], row = [[self graphicsRows] indexOfObject:@2];
+    NSUInteger gfx = [_left.groups indexOfObject:@0], row = [[self graphicsRows] indexOfObject:@3];
     if (sc && !strcmp(sc, "filter") && gfx != NSNotFound && row != NSNotFound) {
         LOG("设置页：测试开关 S2A_SETTINGS_SCROLL=filter");
         [_left.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:gfx] atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
@@ -507,7 +507,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
 - (NSArray<NSNumber *> *)graphicsRows {
     BOOL fpsP = NO;
     for (S2ACPatchGroup *g in _patchGroups) for (S2ACPatchItem *it in g.items) if (it.followsFps60) fpsP = YES;
-    NSMutableArray *rows = [@[@0, @1, @2, @3] mutableCopy];
+    NSMutableArray *rows = [@[@0, @1, @2, @3, @4] mutableCopy];
     [rows addObject:@21];   // 游戏内亮度（按款，所有游戏都有；跟随系统 / 50 / 65 / 80 / 100%）
     [rows addObject:@6];   // 满屏：没有宽屏补丁也列（11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」，#2205），缺省关；有补丁时副标题写补丁接管
     if (fpsP) [rows addObject:@7];
@@ -611,14 +611,10 @@ static NSString *recommended_note(NSString *key, NSString *note) {
         // PR3d HDR 开关联动（照 nxnative Upscaling 行 needs=DM_HDR=0 形态映射，S2A_HDR 是启动环境开关、无设置页行）：
         //   HDR 管线接手时上屏增强一族对 HDR 窗口旁路（8 位感知缩放不适配 PQ 码值）——行下写产品限制提示，不置灰：
         //   SDR 窗口（排空帧：先缩放后 mode 2 转换）照常用这两行，置灰会谎报「设置无效」
-        // 帧率上限（row 3，11-25 #502）：显示 = 生效。上限只压补丁抬高的帧率，不压游戏原生出图率
-        //   （graphics/nvn/gfx/nvn/nvn_fps.c，压下去按帧推进的款就慢）。局内选了 30、这局帧率没被补丁抬高 → 写明这一局上限 30 不生效；
-        //   不在局内（s2a_fps_raised 拿不到局况）选了 30 → 常驻写这个上限管什么（#2461：游戏外选 30 看不到局内那句，以为会锁 30）
-        if (row == 3) { NSString *cap = s2a_ios_graphics_snapshot(s2a_ios_settings_defaults())[option[@"key"]];
-            BOOL running = s2a_host_session_state && s2a_fps_raised && s2a_host_session_state() == S2A_SESSION_RUNNING;
-            NSString *note = ![cap isEqual:@"30"] ? nil : !running ? S2AL(@"gfx.fpsLimit.note") : !s2a_fps_raised() ? S2AL(@"gfx.fpsLimit.native.note") : nil;
-            return [self sliderCell:option note:recommended_note(option[@"key"], note)]; }
-        if (row != 2) return [self sliderCell:option note:recommended_note(option[@"key"], row == 1 && s2a_ios_hdr_upscale_bypassed() ? S2AL(@"gfx.hdrUpscaleBypass.note") : nil)];
+        // 帧率上限（row 4；s2a_ios_graphics_options 下标 0 分辨率 / 1 输出分辨率 / 2 抗锯齿 / 3 缩放滤镜 / 4 帧率上限）
+        if (row == 4) {
+            return [self sliderCell:option note:recommended_note(option[@"key"], nil)]; }
+        if (row != 3) return [self sliderCell:option note:recommended_note(option[@"key"], row == 2 && s2a_ios_hdr_upscale_bypassed() ? S2AL(@"gfx.hdrUpscaleBypass.note") : nil)];
         NSArray *values = option[@"values"];
         NSInteger selected = [values indexOfObject:s2a_ios_graphics_snapshot(s2a_ios_settings_defaults())[option[@"key"]]];
         // 画质提升（11-15 维护者：标准 / 2D 游戏专用 / 锐利放大）：选了锐利放大（MetalFX）才在标题下写一行代价，另两档不写；

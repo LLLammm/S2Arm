@@ -73,7 +73,7 @@ static uint8_t *g_gtouch;   // 每块一字节：游戏放开过（s2a_guest_com
 static uint8_t *g_gpin;     // 每块一字节：已建或正在建零拷贝 GPU 缓冲的块 = 1，冷降级不可触碰
 static int g_budget_explicit;   // 1 = S2A_GUEST_FILE_ANON_BUDGET_MB 显式设定，不做局内动态预算调整
 static uint64_t g_budget_cap;   // 本局匿名预算硬上限（room - margin，受天花板与物理上限约束）
-static uint64_t g_reclaim_n, g_demote_n, g_promote_n;   // 局内释放回收 / 冷块降级 / 热池提升块数（日志）
+static uint64_t g_reclaim_n, g_demote_n, g_promote_n, g_demote_skip_n, g_promote_skip_n;   // 局内释放回收 / 冷块降级 / 热池提升及跳过块数（日志）
 static int gchunk_alloc(uint8_t st) {
     free(g_gchunk); free(g_gtouch); free(g_cflip); free(g_gpin); g_gchunk_n = (g_size + GCHUNK - 1) / GCHUNK;
     g_gchunk = malloc(g_gchunk_n ? g_gchunk_n : 1); g_gtouch = calloc(g_gchunk_n ? g_gchunk_n : 1, 1);
@@ -812,7 +812,7 @@ static void guest_file_map(uint64_t room) {
     g_rec_off = be && *be && !budget;   // 显式设 0 的对照局不写预算记录
     g_budget_explicit = be && *be;
     g_budget_cap = room > margin ? room - margin : 0;
-    g_reclaim_n = g_demote_n = g_promote_n = 0;
+    g_reclaim_n = g_demote_n = g_promote_n = g_demote_skip_n = g_promote_skip_n = 0;
     if (!gchunk_alloc(budget ? GC_UNDEC : GC_FILE)) { LOG("【红】客体内存文件后备：块状态表分配失败，照旧用匿名内存"); close(fd); return; }
     if (budget) {   // 溢出模式：窗口保持匿名占位
         g_gwhole = 0; g_anon_budget = budget; g_anon_used = 0; g_gfd = fd;
@@ -1028,6 +1028,9 @@ static int gchunk_to_file(uint64_t i, int with_carve) {
     return bad;
 }
 // 局内动态调匿名预算（持 g_gchunk_mu 前调用，内部加锁）
+//   重要：必须等心跳量过真实宿主实占（g_host_peak > 0）后才允许上调，避免开局加载尚未分 Metal 显存时
+//   看到 7.9 GB 虚高余量把预算冲爆到 7.6 GB、引发 iOS 压缩器狂转（other processes 55%、掉到 22 fps）；
+//   下调（突发高占用保护）任何时刻生效
 static void budget_adapt_now(uint64_t max_grow) {
     if (g_budget_explicit || g_gwhole || g_gfd < 0 || !g_gchunk) return;
     uint64_t av = atomic_load(&g_flip_avail_test);
@@ -1038,13 +1041,15 @@ static void budget_adapt_now(uint64_t max_grow) {
     uint64_t cap = g_budget_cap;
     if (g_budget_ceil && (!cap || g_budget_ceil < cap)) cap = g_budget_ceil;
     { const char *pv = getenv("S2A_GUEST_PHYS_MB"); uint64_t ph = pv && *pv ? strtoull(pv, NULL, 10) << 20 : phys_mem();
-      uint64_t pcap = s2a_guest_phys_cap(ph, g_host_peak, env_mb("S2A_GUEST_PHYS_RESERVE_MB", 2048));
+      uint64_t h_est = g_host_peak > (2560ull << 20) ? g_host_peak : (2560ull << 20);
+      uint64_t pcap = s2a_guest_phys_cap(ph, h_est, env_mb("S2A_GUEST_PHYS_RESERVE_MB", 2048));
       if (pcap && (!cap || pcap < cap)) cap = pcap; }
-    uint64_t grow_fl = env_mb("S2A_GUEST_ANON_GROW_FLOOR_MB", 1536);
-    uint64_t shrink_fl = env_mb("S2A_GUEST_ANON_SHRINK_FLOOR_MB", 1024);
+    uint64_t grow_fl = env_mb("S2A_GUEST_ANON_GROW_FLOOR_MB", 2560);
+    uint64_t shrink_fl = env_mb("S2A_GUEST_ANON_SHRINK_FLOOR_MB", 1792);
+    uint64_t eff_grow = g_host_peak > 0 ? max_grow : 0;   // 开局未测到宿主实占前只许收紧、不许上调
     pthread_mutex_lock(&g_gchunk_mu);
     uint64_t old = g_anon_budget;
-    uint64_t next = s2a_guest_budget_adapt(old, g_anon_used, av, cap, grow_fl, shrink_fl, max_grow, GCHUNK);
+    uint64_t next = s2a_guest_budget_adapt(old, g_anon_used, av, cap, grow_fl, shrink_fl, eff_grow, GCHUNK);
     if (next != old) {
         g_anon_budget = next;
         pthread_mutex_unlock(&g_gchunk_mu);
@@ -1112,7 +1117,8 @@ static int mig_collect_segs(uint64_t cl, uint64_t ch, int want_file, mig_seg *se
             continue;
         }
         if (info.protection != (VM_PROT_READ | VM_PROT_WRITE)) return -1;
-        if (info.ref_count > 1 || info.share_mode == SM_TRUESHARED || info.share_mode == SM_SHARED_ALIASED) return -1;
+        // Darwin submap 的 ref_count 对私有匿名段常 >1（影子/子映射计数），只按 share_mode 排除真正的共享别名
+        if (info.share_mode == SM_TRUESHARED || info.share_mode == SM_SHARED_ALIASED) return -1;
         if (want_file) {
             if (!info.external_pager) return -1;
         } else {
@@ -1152,7 +1158,7 @@ int s2a_guest_demote_chunk(uint64_t i) {
     }
     mig_seg segs[64]; uint64_t total_rw = 0;
     int nseg = mig_collect_segs(cl, ch, 0, segs, 64, &total_rw);
-    if (nseg < 0) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+    if (nseg < 0) { g_demote_skip_n++; pthread_mutex_unlock(&g_mig_mu); return 0; }
     size_t pg = (size_t)getpagesize(); g_mig_pg = pg;
     unsigned char *vec = total_rw ? malloc((size_t)(GCHUNK / pg + 1)) : NULL;
     if (total_rw && !vec) { pthread_mutex_unlock(&g_mig_mu); return 0; }
@@ -1227,7 +1233,7 @@ static int vawin_promote_chunk(uint64_t i) {
     if (gc_get(i) != GC_FILE || nvn_be_pool_host_overlap(cl, ch) > 0) { pthread_mutex_unlock(&g_mig_mu); return 0; }
     mig_seg segs[64]; uint64_t total_rw = 0;
     int nseg = mig_collect_segs(cl, ch, 1, segs, 64, &total_rw);
-    if (nseg < 0) { pthread_mutex_unlock(&g_mig_mu); return 0; }
+    if (nseg < 0) { g_promote_skip_n++; pthread_mutex_unlock(&g_mig_mu); return 0; }
     size_t pg = (size_t)getpagesize(); g_mig_pg = pg;
     uint8_t *stage = NULL;
     if (total_rw) {
@@ -1316,14 +1322,17 @@ static int vawin_promote_chunk(uint64_t i) {
     return ok;
 }
 static int demote_one_cold_cand(void) {
-    uint64_t cand = UINT64_MAX;
-    pthread_mutex_lock(&g_cold_mu);
-    while (g_cold_cand_n > 0) {
-        uint64_t c = g_cold_cand[--g_cold_cand_n];
-        if (c < g_gchunk_n && gc_get(c) == GC_ANON && !(g_gpin && __atomic_load_n(&g_gpin[c], __ATOMIC_ACQUIRE))) { cand = c; break; }
+    for (;;) {
+        uint64_t cand = UINT64_MAX;
+        pthread_mutex_lock(&g_cold_mu);
+        while (g_cold_cand_n > 0) {
+            uint64_t c = g_cold_cand[--g_cold_cand_n];
+            if (c < g_gchunk_n && gc_get(c) == GC_ANON && !(g_gpin && __atomic_load_n(&g_gpin[c], __ATOMIC_ACQUIRE))) { cand = c; break; }
+        }
+        pthread_mutex_unlock(&g_cold_mu);
+        if (cand == UINT64_MAX) return 0;
+        if (s2a_guest_demote_chunk(cand)) return 1;
     }
-    pthread_mutex_unlock(&g_cold_mu);
-    return cand != UINT64_MAX ? s2a_guest_demote_chunk(cand) : 0;
 }
 // 建零拷贝 Metal 缓冲前调用（nvn_mtl.m nocopy_buf）：
 //   ① 标记覆盖到的块为已钉住（冷降级不再碰它）；
@@ -1359,7 +1368,8 @@ void s2a_guest_commit(uint64_t a, uint64_t n) {
     if (g_gwhole) return;
     for (i = i0; i <= i1; i++) { uint8_t st = gc_get(i); if (st == GC_UNDEC || st == GC_CARVE) break; }
     if (i > i1) return;   // 全定过（常态）：不加锁
-    if (g_anon_used >= g_anon_budget) budget_adapt_now((i1 - i0 + 1) * GCHUNK);
+    // 只在已测到宿主实占后才在 commit 时按需微调，避免开局加载期虚高余量冲爆预算
+    if (g_anon_used >= g_anon_budget && g_host_peak > 0) budget_adapt_now(GCHUNK);
     pthread_mutex_lock(&g_gchunk_mu);
     for (i = i0; i <= i1; i++) {
         uint8_t st = g_gchunk[i]; if (st == GC_ANON || st == GC_FILE) continue;
@@ -1623,11 +1633,12 @@ void s2a_guest_backing_log(void) {
     budget_adapt_now(4 * GCHUNK);
     flip_update();   // 心跳也判一次：余量回升时恢复按匿名
     uint64_t sum[4]; s2a_guest_backing_sum(sum);
-    LOG("[客体后备] %s：匿名块 %llu MB（已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms；释放回收 %llu / 冷降级 %llu / 热提升 %llu 块", g_gwhole ? "整段进文件" : "溢出模式",
+    LOG("[客体后备] %s：匿名块 %llu MB（已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms；释放回收 %llu / 冷降级 %llu（跳过 %llu）/ 热提升 %llu（跳过 %llu）块", g_gwhole ? "整段进文件" : "溢出模式",
         (unsigned long long)(sum[GC_ANON] >> 20), (unsigned long long)(g_anon_used >> 20), (unsigned long long)(g_anon_budget >> 20),
         (unsigned long long)(sum[GC_FILE] >> 20), (unsigned long long)(sum[GC_CARVE] >> 20), (unsigned long long)(sum[GC_UNDEC] >> 20), g_hmin == UINT64_MAX ? -1ll : (long long)(g_hmin >> 20),
         (unsigned long long)g_flip_calls, g_flip_ns / 1e6, g_flip_ns_max / 1e6,
-        (unsigned long long)g_reclaim_n, (unsigned long long)g_demote_n, (unsigned long long)g_promote_n);
+        (unsigned long long)g_reclaim_n, (unsigned long long)g_demote_n, (unsigned long long)g_demote_skip_n,
+        (unsigned long long)g_promote_n, (unsigned long long)g_promote_skip_n);
     s2a_guest_heat_log();
     // 若匿名已超/顶满预算，心跳最多主动降级 4 个冷匿名块（128 MB），既为后续新块腾出匿名额度，也在突发高占用时主动压回物理实占
     if (!g_gwhole && g_anon_used >= g_anon_budget) {
@@ -1678,7 +1689,7 @@ int s2a_window_session_reset(void) {
                 info.protection, info.max_protection, info.user_tag, info.share_mode, depth);
         a = r + sz;
     }
-    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); if (g_gpin) memset(g_gpin, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; g_reclaim_n = g_demote_n = g_promote_n = 0; pthread_mutex_unlock(&g_gchunk_mu);
+    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); if (g_gpin) memset(g_gpin, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; g_reclaim_n = g_demote_n = g_promote_n = g_demote_skip_n = g_promote_skip_n = 0; pthread_mutex_unlock(&g_gchunk_mu);
         pthread_mutex_lock(&g_cold_mu); g_cold_cand_n = 0; pthread_mutex_unlock(&g_cold_mu);
         LOG("重建客体窗口：文件后备溢出模式块状态清回未定、匿名累计清零（预算 %llu MB）", (unsigned long long)(g_anon_budget >> 20)); }
     LOG("%s重建客体窗口：逐段盖完；签名代码页 %d 段 %llu KB 原样留着给新局复用，盖不掉 %d 段", bad ? "【红】" : "", kept, (unsigned long long)(kept_b >> 10), bad);
