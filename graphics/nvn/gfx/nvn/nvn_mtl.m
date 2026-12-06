@@ -6605,178 +6605,46 @@ static void gpu_land(const tex_t *t) {
 static nvn_hmap g_eager_at = {.klen = sizeof(alias_key)};   // key → 1 + the frame it was last landed eagerly (under g_smu)
 static uint64_t g_eager_frames, g_eager_tex, g_eager_b0;
 static int g_eager_off = -1;   // DM_NVN_LAND_EAGER=0 (read once); a test may set it around a negative control
-static int g_eager_sync = -1;  // DM_NVN_LAND_EAGER_SYNC=1 forces old synchronous submit-thread readback
-static dispatch_queue_t g_eager_q;
-static _Atomic int g_eager_inflight;
-enum { EAGER_EVERY = 30, EAGER_PRUNE = 600 };
+enum { EAGER_EVERY = 30, EAGER_PRUNE = 600, EAGER_PER_FRAME = 1 };
 static void gpu_land_eager(void) {
     if (g_eager_off < 0) { const char *e = getenv("DM_NVN_LAND_EAGER"); g_eager_off = e && atoi(e) == 0; }
-    if (g_eager_sync < 0) { const char *e = getenv("DM_NVN_LAND_EAGER_SYNC"); g_eager_sync = e && atoi(e) > 0; }
-    { static int gl_off = -1; if (gl_off < 0) { const char *e = getenv("DM_NVN_GPU_LAND"); gl_off = e && atoi(e) == 0; } if (gl_off) return; }
     if (g_eager_off || !on_sub_thread()) return;
-    static uint64_t last = UINT64_MAX; uint64_t f = atomic_load(&g_cur_frame); if (f == last) return;
-    // #2583 根修：默认异步批量回写（单在途防内存堆积）；上一批异步回写还没完成时本帧先跳过、不推进 g_eager_at
-    if (!g_eager_sync && atomic_load_explicit(&g_eager_inflight, memory_order_acquire) > 0) return;
-    last = f; g_eager_frames++;
+    static uint64_t last = UINT64_MAX; uint64_t f = atomic_load(&g_cur_frame); if (f == last) return; last = f; g_eager_frames++;
+    static uint32_t per_frame = 0;
+    if (!per_frame) { const char *e = getenv("DM_NVN_LAND_EAGER_PER_FRAME"); int v = e && *e ? atoi(e) : EAGER_PER_FRAME; per_frame = v > 0 ? (uint32_t)v : 1u; }
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
-    if (g_eager_sync) {
-        alias_key *ks = NULL; uint32_t n = 0, cap = 0;
-        pthread_mutex_lock(&g_smu);
-        for (uint32_t i = 0; i < g_alias_wrote.cap; i++) {
-            void *v = g_alias_wrote.vals[i]; if (!v || (uint64_t)(uintptr_t)v > done) continue;
-            const alias_key *k = (const alias_key *)(g_alias_wrote.keys + (size_t)i * g_alias_wrote.klen);
-            uint64_t at = (uint64_t)(uintptr_t)nvn_hm_get(&g_eager_at, k);
-            if (at && f + 1 - at < EAGER_EVERY) continue;
-            if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
-            ks[n++] = *k; nvn_hm_put(&g_eager_at, k, (void *)(uintptr_t)(f + 1));
-        }
-        if (!(g_eager_frames % EAGER_PRUNE)) {
-            alias_key *dk = NULL; uint32_t dn = 0, dc = 0;
-            for (uint32_t i = 0; i < g_eager_at.cap; i++) { if (!g_eager_at.vals[i]) continue; const alias_key *k = (const alias_key *)(g_eager_at.keys + (size_t)i * g_eager_at.klen);
-                if (nvn_hm_get(&g_alias_wrote, k)) continue;
-                if (dn == dc) { uint32_t nc = dc ? 2 * dc : 64; alias_key *q = realloc(dk, nc * sizeof *q); if (!q) break; dk = q; dc = nc; }
-                dk[dn++] = *k; }
-            for (uint32_t i = 0; i < dn; i++) nvn_hm_del(&g_eager_at, &dk[i]);
-            free(dk);
-        }
-        pthread_mutex_unlock(&g_smu);
-        uint64_t b0 = g_land_b; g_land_why = "after its writes completed";
-        for (uint32_t i = 0; i < n; i++) {
-            pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p || !p->mem) continue;
-            tex_t t; memset(&t, 0, sizeof t); t.d = ks[i].d; t.pool = p; t.off = ks[i].off; nvn_tex_layout(&t.d, &t.L); t.mem = p->mem + ks[i].off;
-            if (!t.L.size || t.off < 0 || (uint64_t)t.off + t.L.size > p->size) continue;
-            gpu_land(&t); g_eager_tex++;
-        }
-        g_land_why = "before an upload"; free(ks);
-        g_eager_b0 += g_land_b - b0;
-        if (g_eager_frames <= 4 || !(g_eager_frames & (g_eager_frames - 1))) MLOG("GPU content landed after its writes completed: frame %llu, %u texture(s) checked, %llu bytes landed (%llu frames, %llu checks, %llu MB so far)",
-            (unsigned long long)f, n, (unsigned long long)(g_land_b - b0), (unsigned long long)g_eager_frames, (unsigned long long)g_eager_tex, (unsigned long long)(g_eager_b0 >> 20));
-        return;
-    }
-    // 异步批量路径（#2583）：提交线程只编 1 个 blit 命令缓冲并 commit，不在提交线程 waitUntilCompleted 或做 CPU nvn_swizzle；
-    //   单批上限 16 MB（防瞬时暂存缓冲推高 iOS 内存峰值），超出的项不写 g_eager_at、下一帧自动接续
-    enum { EAGER_BATCH_MAX = 16u << 20 };
-    land_e *cand = NULL; uint32_t nc = 0, ccap = 0; uint64_t gen0 = 0; size_t ctot = 0;
-    pthread_mutex_lock(&g_smu); gen0 = g_alias_pool_drop_gen;
-    for (uint32_t i = 0; i < g_alias_wrote.cap; i++) {
-        void *v = g_alias_wrote.vals[i]; uint64_t wf = (uint64_t)(uintptr_t)v;
-        if (!wf || wf > done) continue;
+    alias_key *ks = NULL; uint32_t n = 0, cap = 0;
+    pthread_mutex_lock(&g_smu);
+    for (uint32_t i = 0; i < g_alias_wrote.cap && n < per_frame; i++) {
+        void *v = g_alias_wrote.vals[i]; if (!v || (uint64_t)(uintptr_t)v > done) continue;   // never written / last write not completed yet
         const alias_key *k = (const alias_key *)(g_alias_wrote.keys + (size_t)i * g_alias_wrote.klen);
         uint64_t at = (uint64_t)(uintptr_t)nvn_hm_get(&g_eager_at, k);
         if (at && f + 1 - at < EAGER_EVERY) continue;
-        pool_t *p = (pool_t *)(uintptr_t)k->pool;
-        if (!p || !p->mem || (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(p)) continue;
-        void *o = nvn_hm_get(&g_alias, k); if (!o || !alias_wb_eligible(k, (__bridge id)o)) continue;
-        size_t b = alias_wb_bytes(k); if (!b) continue;
-        if (nc && ctot + b > EAGER_BATCH_MAX) continue;
-        if (nc == ccap) { uint32_t ncap = ccap ? 2 * ccap : 16; land_e *q = realloc(cand, ncap * sizeof *q); if (!q) break; cand = q; ccap = ncap; }
-        nvn_hm_put(&g_eager_at, k, (void *)(uintptr_t)(f + 1));
-        cand[nc++] = (land_e){*k, (void *)CFBridgingRetain((__bridge id)o), wf, b}; ctot += b;
+        // #2583 分帧限流：每帧最多同步落 EAGER_PER_FRAME 张，剩余项不写 g_eager_at、下一帧自动接续（不跨队列异步提交、不留后台 Metal 命令）
+        if (n == cap) { uint32_t nc = cap ? 2 * cap : 4; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
+        ks[n++] = *k; nvn_hm_put(&g_eager_at, k, (void *)(uintptr_t)(f + 1));
     }
-    if (!(g_eager_frames % EAGER_PRUNE)) {
+    if (!(g_eager_frames % EAGER_PRUNE)) {   // keys whose texture is gone (no longer in g_alias_wrote)
         alias_key *dk = NULL; uint32_t dn = 0, dc = 0;
         for (uint32_t i = 0; i < g_eager_at.cap; i++) { if (!g_eager_at.vals[i]) continue; const alias_key *k = (const alias_key *)(g_eager_at.keys + (size_t)i * g_eager_at.klen);
             if (nvn_hm_get(&g_alias_wrote, k)) continue;
-            if (dn == dc) { uint32_t ndc = dc ? 2 * dc : 64; alias_key *q = realloc(dk, ndc * sizeof *q); if (!q) break; dk = q; dc = ndc; }
+            if (dn == dc) { uint32_t nc = dc ? 2 * dc : 64; alias_key *q = realloc(dk, nc * sizeof *q); if (!q) break; dk = q; dc = nc; }
             dk[dn++] = *k; }
         for (uint32_t i = 0; i < dn; i++) nvn_hm_del(&g_eager_at, &dk[i]);
         free(dk);
     }
     pthread_mutex_unlock(&g_smu);
-    if (!nc) { free(cand); return; }
-    // 在 g_smu 外、g_wb_mu 内按 gen0 + gpw_stale 过滤（同 gpu_land 锁序 g_wb_mu → g_gpw_mu，防池在解锁后被删）
-    land_e *L = NULL; uint32_t n2 = 0; size_t tot = 0;
-    pthread_mutex_lock(&g_wb_mu);
-    for (uint32_t i = 0; i < nc; i++) {
-        int keep = 0;
-        if (g_alias_pool_drop_gen == gen0) {
-            pool_t *p = (pool_t *)(uintptr_t)cand[i].k.pool;
-            nvn_texlayout TL; nvn_tex_layout(&cand[i].k.d, &TL);
-            if (p && p->mem && TL.size && cand[i].k.off >= 0 && (uint64_t)cand[i].k.off + TL.size <= p->size) {
-                uint64_t *r0 = NULL, b0 = 0; keep = gpw_stale(p->mem + cand[i].k.off, TL.size, &r0, &b0) > 0; free(r0);
-            }
-        }
-        if (keep) {
-            if (!L) L = malloc((size_t)nc * sizeof *L);
-            if (L) { L[n2++] = cand[i]; tot += cand[i].sz; g_eager_tex++; continue; }
-        }
-        CFBridgingRelease(cand[i].o);
+    uint64_t b0 = g_land_b; g_land_why = "after its writes completed";
+    for (uint32_t i = 0; i < n; i++) {
+        pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p || !p->mem) continue;
+        tex_t t; memset(&t, 0, sizeof t); t.d = ks[i].d; t.pool = p; t.off = ks[i].off; nvn_tex_layout(&t.d, &t.L); t.mem = p->mem + ks[i].off;
+        if (!t.L.size || t.off < 0 || (uint64_t)t.off + t.L.size > p->size) continue;
+        gpu_land(&t); g_eager_tex++;
     }
-    pthread_mutex_unlock(&g_wb_mu);
-    free(cand);
-    if (!n2 || !tot || !gpu_go()) {
-        for (uint32_t i = 0; i < n2; i++) CFBridgingRelease(L[i].o);
-        free(L); return;
-    }
-    qsort(L, n2, sizeof *L, land_cmp);
-    id<MTLBuffer> buf = [g_dev newBufferWithLength:tot options:MTLResourceStorageModeShared];
-    if (!buf) {
-        for (uint32_t i = 0; i < n2; i++) CFBridgingRelease(L[i].o);
-        free(L); return;
-    }
-    static dispatch_once_t once_eq;
-    dispatch_once(&once_eq, ^{ g_eager_q = dispatch_queue_create("s2a.nvn.eager_land", DISPATCH_QUEUE_SERIAL); });
-    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb); size_t o2 = 0;
-    for (uint32_t i = 0; i < n2; i++) {
-        alias_key *k = &L[i].k; id<MTLTexture> mt = (__bridge id<MTLTexture>)L[i].o;
-        nvn_texlayout TL; nvn_tex_layout(&k->d, &TL);
-        unsigned nl = k->d.levels ? k->d.levels : 1, layers = TL.layers ? TL.layers : 1; int is3d = k->d.target == NVN_TEXTURE_TARGET_3D;
-        for (unsigned ly = 0; ly < layers; ly++) for (unsigned lv = 0; lv < nl; lv++) {
-            uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
-            nvn_deswizzle_geom(&k->d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
-            uint32_t lw = MAX(k->d.width >> lv, 1u), lh = (k->d.target == 0 || k->d.target == 3) ? 1u : MAX(k->d.height >> lv, 1u); size_t img = (size_t)rb * rows;
-            for (uint32_t z = 0; z < slices; z++)
-                [b copyFromTexture:mt sourceSlice:is3d ? 0 : ly sourceLevel:lv sourceOrigin:MTLOriginMake(0, 0, is3d ? z : 0) sourceSize:MTLSizeMake(lw, lh, 1)
-                          toBuffer:buf destinationOffset:o2 + (size_t)z * img destinationBytesPerRow:rb destinationBytesPerImage:img];
-            o2 += img * slices;
-        }
-    }
-    [b endEncoding];
-    atomic_fetch_add_explicit(&g_eager_inflight, 1, memory_order_release);
-    res_commit();
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
-        BOOL cb_ok = doneCb.status == MTLCommandBufferStatusCompleted;
-        dispatch_async(g_eager_q, ^{
-            size_t off2 = 0; uint64_t landed = 0;
-            for (uint32_t i = 0; i < n2; i++) {
-                alias_key k = L[i].k; id mt = CFBridgingRelease(L[i].o); (void)mt;
-                if (cb_ok) {
-                    nvn_texlayout TL; nvn_tex_layout(&k.d, &TL); unsigned nl = k.d.levels ? k.d.levels : 1, layers = TL.layers ? TL.layers : 1;
-                    pthread_mutex_lock(&g_wb_mu);
-                    const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
-                    uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
-                    if (tmp) {
-                        uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, TL.size, &runs, &sb), swz = 1;
-                        if (nr) {
-                            safe_copy(tmp, dst, TL.size); size_t o3 = off2;
-                            for (unsigned ly = 0; ly < layers && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
-                                uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
-                                nvn_deswizzle_geom(&k.d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
-                                if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
-                                o3 += (size_t)rb * rows * slices;
-                            }
-                            for (int r = 0; swz && r < nr; r++) {
-                                uint64_t a = runs[2 * r], e = runs[2 * r + 1];
-                                if (!span_readable(dst + a, e - a)) { g_land_unreadable_b += e - a; continue; }
-                                dm_guest_write_prepare(dst + a, e - a); memcpy(dst + a, tmp + a, e - a);
-                                gpw_clear((uint64_t)(uintptr_t)dst + a, e - a); landed += e - a;
-                            }
-                        }
-                        free(runs); free(tmp);
-                    }
-                    pthread_mutex_unlock(&g_wb_mu);
-                }
-                off2 += L[i].sz;
-            }
-            free(L);
-            (void)buf;
-            if (landed) { pthread_mutex_lock(&g_wb_mu); g_land_tex++; g_land_b += landed; g_eager_b0 += landed; pthread_mutex_unlock(&g_wb_mu); }
-            atomic_fetch_sub_explicit(&g_eager_inflight, 1, memory_order_release);
-        });
-    }];
-    [cb commit];
-    if (g_eager_frames <= 4 || !(g_eager_frames & (g_eager_frames - 1))) MLOG("GPU content landed after its writes completed (async): frame %llu, %u texture(s) queued (%llu KB), %llu frames, %llu checks, %llu MB landed so far",
-        (unsigned long long)f, n2, (unsigned long long)(tot >> 10), (unsigned long long)g_eager_frames, (unsigned long long)g_eager_tex, (unsigned long long)(g_eager_b0 >> 20));
+    g_land_why = "before an upload"; free(ks);
+    g_eager_b0 += g_land_b - b0;
+    if (g_eager_frames <= 4 || !(g_eager_frames & (g_eager_frames - 1))) MLOG("GPU content landed after its writes completed: frame %llu, %u texture(s) checked, %llu bytes landed (%llu frames, %llu checks, %llu MB so far)",
+        (unsigned long long)f, n, (unsigned long long)(g_land_b - b0), (unsigned long long)g_eager_frames, (unsigned long long)g_eager_tex, (unsigned long long)(g_eager_b0 >> 20));
 }
 static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;
