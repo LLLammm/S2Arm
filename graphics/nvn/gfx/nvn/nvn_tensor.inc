@@ -565,7 +565,7 @@ static void tensor_standin(NvShader *cs) {
         return;
     }
     int dom = cs->tensor_sq ? 1 : cs->tensor_srgb ? 2 : 0;   // 出口层的输出域（文件头）：0 同域、1 平方、2 sRGB 解码
-    if (!(cs->tensor_log & 2)) { cs->tensor_log |= 2; MLOG("张量核网络顶替：%s 不派发，读 %lux%lu（格式 %lu）→ 写 %lux%lu（格式 %lu）用 MetalFX 空间放大%s", cs->key, (unsigned long)c.width, (unsigned long)c.height, (unsigned long)c.pixelFormat, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)o.pixelFormat,
+    if (!(cs->tensor_log & 2)) { cs->tensor_log |= 2; MLOG("张量核网络顶替：%s 不派发，读 %lux%lu（格式 %lu）→ 写 %lux%lu（格式 %lu）用 MetalFX 放大%s", cs->key, (unsigned long)c.width, (unsigned long)c.height, (unsigned long)c.pixelFormat, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)o.pixelFormat,
         dom == 1 ? "；它的输出是读的画面逐分量带符号平方加残差（HMUL2 R, R, |R|），放大前先把输入平方" : dom == 2 ? "；它的输出是读的画面加残差后从 sRGB 解码成线性（HSETP2 R, 0.04045），放大前先把输入 sRGB 解码" : ""); }
     int icrop = io && (rio[6] || rio[7]);   // 分屏输入块不在左上角：先拷进临时图（tensor_rect_io）
     id<MTLTexture> crop = icrop ? tensor_in_tex(c.pixelFormat, rio[0], rio[1], MTLTextureUsageShaderRead) : nil;

@@ -212,7 +212,13 @@ static void api_fail(int id, uint64_t bytes, const char *what) {
     ledger("映射失败", why); die("低区映射失败：%s，见上一行低区账", what);
 }
 static void api_snapshot(uint64_t *t, uint64_t *b, uint64_t *r, uint64_t *u, uint64_t *tr) {
-    lowva_lock(); scan(t, b); *r = g_reserve; *u = untracked(*t); int64_t x = tracked(); *tr = x > 0 ? (uint64_t)x : 0; pthread_mutex_unlock(&g_mu);
+    lowva_lock(); uint64_t tt = 0, bb = 0; scan(&tt, &bb);
+    if (t) *t = tt;
+    if (b) *b = bb;
+    if (r) *r = g_reserve;
+    if (u) *u = untracked(tt);
+    if (tr) { int64_t x = tracked(); *tr = x > 0 ? (uint64_t)x : 0; }
+    pthread_mutex_unlock(&g_mu);
 }
 static const s2a_lowva_api API = { sizeof(s2a_lowva_api), S2A_LOWVA_VERSION, api_user, api_acquire, api_note, api_fail, api_snapshot };
 const s2a_lowva_api *s2a_lowva(void) { return &API; }

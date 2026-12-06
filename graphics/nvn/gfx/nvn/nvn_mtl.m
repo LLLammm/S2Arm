@@ -13908,8 +13908,8 @@ static int sh_release_on(void) {
             const s2a_lowva_api *(*get)(void) = (const s2a_lowva_api *(*)(void))dlsym(RTLD_DEFAULT, "s2a_lowva");
             const s2a_lowva_api *lv = get ? get() : NULL;
             if (lv && lv->size >= sizeof(s2a_lowva_api) && lv->version == S2A_LOWVA_VERSION && lv->snapshot) {
-                uint64_t holes = 0;
-                lv->snapshot(&holes, &largest, NULL, NULL, NULL);
+                uint64_t holes = 0, reserve = 0, untracked = 0, tracked = 0;
+                lv->snapshot(&holes, &largest, &reserve, &untracked, &tracked);
             }
         }
 #endif
