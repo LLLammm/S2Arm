@@ -281,6 +281,15 @@ int main(void) {
                 for (int i = 0; i < 30; i++) s2a_guest_budget_note(9000 * MB);
                 f = fopen(rp, "r"); n5 = f ? fscanf(f, "%llu %llu %llu %llu %llu", &r[0], &r[1], &r[2], &r[3], &r[4]) : 0; if (f) fclose(f);
                 CHECK(n5 == 5 && r[3] == 30 && r[4] == 6652, "⑫c 第 30 次心跳记一笔：第四项 %llu（期望 30）、天花板 %llu（期望 6652）", r[3], r[4]);
+
+                // 顶着低天花板（499 MB）稳跑满 5 分钟且余量充裕（3000 MB >= 512 + 1024 + 32）→ 天花板按步长放宽到 1523 MB
+                f = fopen(rp, "w"); fprintf(f, "499 3000 8188 30 499\n"); fclose(f);
+                v1 = s2a_guest_overflow_budget_ios(NULL, 8188 * MB, 512 * MB, 0, &src, &pb, &ph);
+                CHECK(v1 == 1523 * MB, "⑫c 顶着 499 天花板稳跑满 5 分钟且余量 3000：放宽一步 → %llu（期望 1523）", (unsigned long long)(v1 / MB));
+                // 同样 499 天花板但上局短局（6 次心跳）→ 不放宽
+                f = fopen(rp, "w"); fprintf(f, "499 3000 8188 6 499\n"); fclose(f);
+                v1 = s2a_guest_overflow_budget_ios(NULL, 8188 * MB, 512 * MB, 0, &src, &pb, &ph);
+                CHECK(v1 == 499 * MB, "⑫c 短局不放宽天花板：%llu（期望 499）", (unsigned long long)(v1 / MB));
             }
             {   // ⑯ 匿名预算按物理封顶（12-03 D-FPJC）。期望手算，输入取 8 GB iPad 真机读数：
                 //   纯函数：7643 − 3109 − 2048 = 2486；host / phys 不知道 → 0（不封顶）；装不下时至少一块 32 MB（不压成 0 = 整段进文件）。

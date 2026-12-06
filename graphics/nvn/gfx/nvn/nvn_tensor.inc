@@ -372,6 +372,9 @@ static id<MTLTexture> tensor_sq_tex(NSUInteger w, NSUInteger h) {
 // 逐分量 sRGB 解码（tensor_srgb）：x ≤ 0.04045 → x / 12.92，否则 ((x + 0.055) / 1.055)^2.4，同出口层那段（门限比较在前，负值走线性段）；d.a = s.a
 static const char k_tensor_sq_msl[] =
 "#include <metal_stdlib>\nusing namespace metal;\n"
+"kernel void tensor_copy(texture2d<float, access::read> s [[texture(0)]], texture2d<float, access::write> d [[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+"  if (p.x >= s.get_width() || p.y >= s.get_height() || p.x >= d.get_width() || p.y >= d.get_height()) return;\n"
+"  d.write(s.read(p), p); }\n"
 "kernel void tensor_sq(texture2d<float, access::read> s [[texture(0)]], texture2d<float, access::write> d [[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if (p.x >= s.get_width() || p.y >= s.get_height() || p.x >= d.get_width() || p.y >= d.get_height()) return;\n"
 "  float4 v = s.read(p); d.write(float4(v.rgb * abs(v.rgb), v.a), p); }\n"
@@ -380,31 +383,34 @@ static const char k_tensor_sq_msl[] =
 "  float4 v = s.read(p); float3 c = select(pow((max(v.rgb, 0.04045f) + 0.055f) / 1.055f, 2.4f), v.rgb / 12.92f, v.rgb <= 0.04045f); d.write(float4(c, v.a), p); }\n";
 // S2Arm #674: k_tensor_sq_msl is compiled from source as well; built at the first stand-in it held the submit thread 74-118 ms in the first 3D scene when the system's compile
 //   cache missed. On Switch 2 with the stand-in on, mtl_init starts the build in the background (tensor_sq_prewarm); the first pass waits for it (tensor_sq_ready), as ixc_prewarm / ixc_ready
-static id<MTLComputePipelineState> g_tsq_ps, g_tsrgb_ps; static NSError *g_tsq_err;
+static id<MTLComputePipelineState> g_tcopy_ps, g_tsq_ps, g_tsrgb_ps; static NSError *g_tsq_err;
 static dispatch_group_t g_tsq_pre;   // the background build, NULL = not started
 static void tensor_sq_build(void) {
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_tensor_sq_msl) options:nil error:&e]; id<MTLFunction> f = lib ? [lib newFunctionWithName:@"tensor_sq"] : nil;
+    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_tensor_sq_msl) options:nil error:&e];
+    id<MTLFunction> c = lib ? [lib newFunctionWithName:@"tensor_copy"] : nil;
+    id<MTLFunction> f = lib ? [lib newFunctionWithName:@"tensor_sq"] : nil;
     id<MTLFunction> g = lib ? [lib newFunctionWithName:@"tensor_srgb"] : nil;
-    g_tsq_ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
+    g_tcopy_ps = c ? [g_dev newComputePipelineStateWithFunction:c error:&e] : nil;
+    g_tsq_ps = g_tcopy_ps && f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
     g_tsrgb_ps = g_tsq_ps && g ? [g_dev newComputePipelineStateWithFunction:g error:&e] : nil; g_tsq_err = e;
 }
 static void tensor_sq_prewarm(void) { if (!nvn2_on() || !tensor_standin_enabled() || g_tsq_pre) return; g_tsq_pre = dispatch_group_create(); dispatch_group_async(g_tsq_pre, s2a_qos_global(S2A_QOS_SHADER_PREFETCH), ^{ @autoreleasepool { tensor_sq_build(); } }); }
-static id<MTLComputePipelineState> tensor_sq_ready(void) { if (g_tsq_pre) dispatch_group_wait(g_tsq_pre, DISPATCH_TIME_FOREVER); else tensor_sq_build(); return g_tsq_ps; }   // once: tensor_sq_pass keeps the table (g_tsrgb_ps is built with it)
+static id<MTLComputePipelineState> tensor_sq_ready(void) { if (g_tsq_pre) dispatch_group_wait(g_tsq_pre, DISPATCH_TIME_FOREVER); else tensor_sq_build(); return g_tsq_ps; }   // once: tensor_sq_pass keeps the table (g_tcopy_ps / g_tsrgb_ps are built with it)
 static uint64_t g_tensor_srgb_runs;
-// dom：1 = 带符号平方（tensor_sq）、2 = sRGB 解码（tensor_srgb）；两个核同一份源码、同一张参数表
+// dom：0 = 1:1 直拷/格式转换（tensor_copy）、1 = 带符号平方（tensor_sq）、2 = sRGB 解码（tensor_srgb）；三个核同一份源码、同一张参数表
 static int tensor_sq_pass(id<MTLTexture> s, id<MTLTexture> d, int dom) {
-    static id<MTLComputePipelineState> ps[2]; static id at; static int failed;
+    static id<MTLComputePipelineState> ps[3]; static id at; static int failed;
     if (failed) return 0;
     if (!at) { NSError *e = nil;
-        ps[0] = tensor_sq_ready(); ps[1] = g_tsrgb_ps; if (!ps[0] || !ps[1]) e = g_tsq_err;
-        at = ps[0] && ps[1] ? rec_table(tab_new(1, 2, 0, &e)) : nil;
-        if (!at) { failed = 1; MLOG("【红】 张量核网络顶替：平方 / sRGB 解码计算核建不出（%s），要换输出域的出口层输出图不写", e.localizedDescription.UTF8String); return 0; } }
-    id ce = enc_c_begin(NULL); enc_c_table(ce, at); tab_tex(at, s, 0); tab_tex(at, d, 1); [ce setComputePipelineState:ps[dom == 2]];
+        ps[1] = tensor_sq_ready(); ps[0] = g_tcopy_ps; ps[2] = g_tsrgb_ps; if (!ps[0] || !ps[1] || !ps[2]) e = g_tsq_err;
+        at = ps[0] && ps[1] && ps[2] ? rec_table(tab_new(1, 2, 0, &e)) : nil;
+        if (!at) { failed = 1; MLOG("【红】 张量核网络顶替：直拷 / 平方 / sRGB 解码计算核建不出（%s），出口层输出图不写", e.localizedDescription.UTF8String); return 0; } }
+    id ce = enc_c_begin(NULL); enc_c_table(ce, at); tab_tex(at, s, 0); tab_tex(at, d, 1); [ce setComputePipelineState:ps[dom == 2 ? 2 : dom == 1 ? 1 : 0]];
     NSUInteger gw = MIN(s.width, d.width), gh = MIN(s.height, d.height);
     enc_c_dispatch(ce, MTLSizeMake((gw + 15) / 16, (gh + 15) / 16, 1), MTLSizeMake(16, 16, 1));
     enc_c_end(ce);
     args_dirty_all();   // the compute table was this pass's: the game's next dispatch binds its own again
-    if (dom == 2) g_tensor_srgb_runs++; else g_tensor_sq_runs++;
+    if (dom == 2) g_tensor_srgb_runs++; else if (dom == 1) g_tensor_sq_runs++;
     return 1;
 }
 
@@ -598,6 +604,43 @@ static void tensor_standin(NvShader *cs) {
     int part = rc[2] || rc[3] || rc[4] != o.width || rc[5] != o.height;   // 输出只写一块：MetalFX 先写同尺寸临时图
     int copy_back = part;
     id<MTLTexture> ot = o;
+    // 1:1 同尺寸无需走 MetalFX 放大器：同格式无域转换直接 blit，否则走轻量单遍 compute（省掉无意义的 MetalFX 槽位/开销，也避免刷新 HUD 输入分辨率）
+    if (rc[0] == rc[4] && rc[1] == rc[5]) {
+        if (!(cs->tensor_log & 32)) { cs->tensor_log |= 32; MLOG("张量核网络顶替：%s 1:1 同尺寸（%lux%lu 格式 %lu → 格式 %lu），直拷跳过 MetalFX", cs->key, (unsigned long)rc[0], (unsigned long)rc[1], (unsigned long)c.pixelFormat, (unsigned long)o.pixelFormat); }
+        c = dlss_usage(tc, c, MTLTextureUsageShaderRead);
+        if (!crop) src = c;
+        if (dom == 0 && c.pixelFormat == o.pixelFormat) {
+            o = dlss_usage(to, o, MTLTextureUsageShaderRead);
+            zskip_del(to->serial);
+            pkg_gpu_wrote(to, 0, 0, 1, 0, 0, (uint32_t)to->d.width, (uint32_t)to->d.height);
+            if (g_wd > 0) { pthread_mutex_lock(&g_wd_mu); s2a_widen_gpu_wrote((uint32_t)to->serial, (uint32_t)tc->serial); pthread_mutex_unlock(&g_wd_mu); }
+            rp_flush();
+            enc_b_copy_texture(blit(), c, 0, 0, MTLOriginMake(icrop ? rio[6] : 0, icrop ? rio[7] : 0, 0), MTLSizeMake(rc[0], rc[1], 1), o, 0, 0, MTLOriginMake(rc[2], rc[3], 0));
+            enc_close_blit();
+        } else {
+            if (part) {
+                if (!(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
+                o = dlss_usage(to, o, MTLTextureUsageShaderRead);
+            } else ot = o = dlss_usage(to, o, MTLTextureUsageShaderWrite);
+            zskip_del(to->serial);
+            pkg_gpu_wrote(to, 0, 0, 1, 0, 0, (uint32_t)to->d.width, (uint32_t)to->d.height);
+            if (g_wd > 0) { pthread_mutex_lock(&g_wd_mu); s2a_widen_gpu_wrote((uint32_t)to->serial, (uint32_t)tc->serial); pthread_mutex_unlock(&g_wd_mu); }
+            rp_flush();
+            if (crop) {
+                enc_b_copy_texture(blit(), c, 0, 0, MTLOriginMake(rio[6], rio[7], 0), MTLSizeMake(rio[0], rio[1], 1), crop, 0, 0, MTLOriginMake(0, 0, 0));
+                enc_close_blit();
+            }
+            if (!tensor_sq_pass(src, ot, dom)) { g_tensor_red++; return; }
+            if (part) {
+                enc_b_copy_texture(blit(), ot, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(rc[4], rc[5], 1), o, 0, 0, MTLOriginMake(rc[2], rc[3], 0));
+                enc_close_blit();
+            }
+        }
+        if (rect) g_tensor_rect_runs++;
+        g_last_end_relaxed = 0; main_barrier_reset();
+        g_tensor_up++;
+        return;
+    }
     if (part && !(ot = tensor_out_tex(o.pixelFormat, rc[4], rc[5], MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) { g_tensor_red++; return; }
     int fuse_fix = dom && (src.width != ot.width || src.height != ot.height) && rc[0] == src.width && rc[1] == src.height;
     id<MTLTexture> in = nil; NvDlss *f = nil; NvTensorTemp *tp = nil;

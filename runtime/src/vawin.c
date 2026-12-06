@@ -419,6 +419,12 @@ uint64_t s2a_guest_overflow_budget_ios(const char *e, uint64_t room, uint64_t ma
     if (died) {   // 上局按 rb 的预算被系统收掉：rb − 一步记成天花板（只降不升）；rb 不到一步（整段 / 预算很小时死掉，不是预算的事）不动天花板。
         //   记录不清、不写「0 0」占位：这局照记录算（天花板夹住），心跳照常更新记录
         if (rec && rb >= BUDGET_STEP && (!g_budget_ceil || rb - BUDGET_STEP < g_budget_ceil)) g_budget_ceil = rb - BUDGET_STEP;
+    } else if (have && g_budget_ceil && beats >= GMEM_BEATS_MIN && *pb + GCHUNK >= g_budget_ceil && *ph >= margin + BUDGET_STEP + GCHUNK) {
+        // 解除永久低谷死锁：上局已顶着天花板稳跑满 5 分钟且未死，同时实测最小余量仍比安全余量多出至少一个步长（1 GB），允许按步长试探放宽天花板
+        uint64_t old_ceil = g_budget_ceil, room_cap = room > margin ? room - margin : 0;
+        g_budget_ceil = g_budget_ceil + BUDGET_STEP >= room_cap ? 0 : g_budget_ceil + BUDGET_STEP;
+        LOG("客体内存：上局顶着天花板 %llu MB 稳跑满 5 分钟且余量 %llu MB 充裕，天花板放宽 → %llu MB（0 = 解除）",
+            (unsigned long long)(old_ceil >> 20), (unsigned long long)(*ph >> 20), (unsigned long long)(g_budget_ceil >> 20));
     }
     { const char *v = getenv("S2A_GUEST_FILE_OVERFLOW_HOST_MB"); uint64_t fh = v && *v ? strtoull(v, NULL, 10) << 20 : g_soft_host ? g_soft_host : 4096ull << 20;
       uint64_t bv = s2a_guest_next_budget(e, room, margin, fh, died, have, *pb, *ph, beats >= GMEM_BEATS_MIN, g_budget_ceil, src);

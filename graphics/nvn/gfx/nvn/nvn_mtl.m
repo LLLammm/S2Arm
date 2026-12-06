@@ -13998,7 +13998,12 @@ static int sh_release_on(void) {
                 lv->snapshot(&holes, &largest, &reserve, &untracked, &tracked);
             }
             int (*gfd_fn)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_guest_fd");
-            if (gfd_fn && gfd_fn() >= 0) mem_tight = 1;
+            if (gfd_fn && gfd_fn() >= 0) {
+                // 仅在可用内存确实吃紧（< 2 GB）时才把文件后备视作内存紧张并卸载预热着色器库；
+                // 12 GB 机型预热完仍有 4–5 GB 余量时保留已预热库，避免进 3D 转视角触发 500+ 次同步重载卡顿
+                uint64_t avail_mem = (uint64_t)os_proc_available_memory();
+                if (avail_mem && avail_mem < (2048ull << 20)) mem_tight = 1;
+            }
         }
 #endif
         g_sh_rel_hole = largest;
@@ -15306,17 +15311,22 @@ static void pool_left_scan(void) {
     uint64_t f = atomic_load(&g_cur_frame); if (!g_pleft.n || f == g_left_frame) return;
     g_left_frame = f;
     uint64_t room0 = pool_room(), spent0 = g_walk_spent; if (!room0) return;   // once a walk (system calls, as the registration batch); each make takes its bytes off
-    uint32_t *ids = malloc(g_pleft.n * sizeof *ids), m = g_pleft.n; if (!ids) return;
-    memcpy(ids, g_pleft.list, m * sizeof *ids); pool_dset_clear(&g_pleft);
-    int full = 0;
-    for (uint32_t j = 0; j < m; j++) {
-        int id_ = (int)ids[j];
-        if (full || (pool_unmade(id_) && pool_tex_size(&g_treg[id_].t) > POOL_FRAME_BYTES)) { pool_dset_add(&g_pleft, id_); continue; }   // after the walk ended / never fits a frame: stays queued, in order
+    // 原地扫描队列：预算满时立刻停止，不再每帧 malloc/memcpy/清空并重插 28,000+ 条目
+    uint32_t m = g_pleft.n, j = 0, w = 0;
+    for (; j < m; j++) {
+        uint32_t id_ = g_pleft.list[j];
+        if (pool_unmade((int)id_) && pool_tex_size(&g_treg[id_].t) > POOL_FRAME_BYTES) { g_pleft.list[w++] = id_; continue; }   // never fits a frame: stays queued, in order
         uint64_t used = g_walk_spent - spent0, room = room0 > used ? room0 - used : 0;
-        if (pool_unmade(id_) && pool_tex_size(&g_treg[id_].t) > room) { full = 1; pool_dset_add(&g_pleft, id_); continue; }
-        g_pool_upd_left++; int lr = pool_tex_update(id_, room); if (lr == 1) pool_dset_add(&g_pleft, id_); pu_settle(id_, lr);
+        if (pool_unmade((int)id_) && pool_tex_size(&g_treg[id_].t) > room) break;   // first that does not fit ends the walk: rest stays untouched in order
+        g_pleft.bits[id_ >> 5] &= ~(1u << (id_ & 31));
+        g_pool_upd_left++; int lr = pool_tex_update((int)id_, room);
+        if (lr == 1) { g_pleft.bits[id_ >> 5] |= 1u << (id_ & 31); g_pleft.list[w++] = id_; }
+        pu_settle((int)id_, lr);
     }
-    free(ids);
+    if (w != j) {
+        if (j < m) memmove(g_pleft.list + w, g_pleft.list + j, (size_t)(m - j) * sizeof *g_pleft.list);
+        g_pleft.n = w + (m - j);
+    }
 }
 // 进名单：这个 ID 等着被画（pool_unwritten_target 为真），按它现在的序列号与别名键挂下标，任一事件到了就进待判（caller holds g_rmu）
 static void pu_watch(int id_) {
@@ -15503,7 +15513,7 @@ static uint64_t pool_gpu(int samp, int dtt, int dpf, int rw, int base, __unsafe_
     if (ti < 0) ti = pool_tab_new(samp, dtt, dpf, rw, base);
     if (ti >= 0) pool_mark_writes(&g_ptab[ti]);
     g_pool_ms += (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
-    if (!(g_pool_calls & 0x3fff)) {   // how the tables stand: whole walks, buffers, entries looked up again by cause, time in all
+    if (!(g_pool_calls & 0x1ffff)) {   // 每 131072 次打一条；玩家口径不在提交线程上锁 g_smu 全表扫 12000+ 条 pool-held + qsort_b，避免每 4–7 帧制造数十毫秒纯 CPU 尖峰
         unsigned nseen = 0; uint64_t bseen = 0;
         for (uint32_t k = 0; k < g_nseen_words; k++) {
             unsigned wi = g_seen_words[k];
@@ -15512,19 +15522,20 @@ static uint64_t pool_gpu(int samp, int dtt, int dpf, int rw, int base, __unsafe_
                 if (id_ > 0 && id_ < g_ntreg && g_treg[id_].ok) { nseen++; bseen += pool_tex_size(&g_treg[id_].t); }
             }
         }
-        unsigned hn_ = 0; uint64_t hb_ = 0;   // pool-held serials and what their textures made now take (#2269: is it bounded)
-        typedef struct { uintptr_t p; uint64_t b; } held_tex;
-        pthread_mutex_lock(&g_smu);
-        held_tex *ht = g_pool_held.n ? malloc(g_pool_held.n * sizeof *ht) : NULL; uint32_t nht = 0;
-        for (uint32_t i = 0; i < g_pool_held.cap; i++) { if (!g_pool_held.vals[i]) continue; hn_++; uint64_t k; memcpy(&k, g_pool_held.keys + (size_t)i * 8, 8);
-            __unsafe_unretained id o = hm_get_id(&g_by_serial, &k); id<MTLTexture> x = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
-            // own storage only, once per texture: one over a (zero-copy) buffer or a view reports the whole of what it sits on, and serials sharing a texture (the sharing table)
-            //   name the same one — summed per serial it read 14 GB against 6 GB allocated on the whole device
-            if (x && !x.buffer && !x.parentTexture && ht && nht < g_pool_held.n) ht[nht++] = (held_tex){(uintptr_t)(__bridge void *)x, x.allocatedSize}; }
-        pthread_mutex_unlock(&g_smu);
-        if (ht) qsort_b(ht, nht, sizeof *ht, ^int(const void *a, const void *b) { uintptr_t x = ((const held_tex *)a)->p, y = ((const held_tex *)b)->p; return x < y ? -1 : x > y; });
-        for (uint32_t i = 0; i < nht; i++) if (!i || ht[i].p != ht[i - 1].p) hb_ += ht[i].b;
-        free(ht);
+        unsigned hn_ = g_pool_held.n; uint64_t hb_ = 0;
+        if (s2a_dev_on && s2a_dev_on()) {
+            hn_ = 0;
+            typedef struct { uintptr_t p; uint64_t b; } held_tex;
+            pthread_mutex_lock(&g_smu);
+            held_tex *ht = g_pool_held.n ? malloc(g_pool_held.n * sizeof *ht) : NULL; uint32_t nht = 0;
+            for (uint32_t i = 0; i < g_pool_held.cap; i++) { if (!g_pool_held.vals[i]) continue; hn_++; uint64_t k; memcpy(&k, g_pool_held.keys + (size_t)i * 8, 8);
+                __unsafe_unretained id o = hm_get_id(&g_by_serial, &k); id<MTLTexture> x = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+                if (x && !x.buffer && !x.parentTexture && ht && nht < g_pool_held.n) ht[nht++] = (held_tex){(uintptr_t)(__bridge void *)x, x.allocatedSize}; }
+            pthread_mutex_unlock(&g_smu);
+            if (ht) qsort_b(ht, nht, sizeof *ht, ^int(const void *a, const void *b) { uintptr_t x = ((const held_tex *)a)->p, y = ((const held_tex *)b)->p; return x < y ? -1 : x > y; });
+            for (uint32_t i = 0; i < nht; i++) if (!i || ht[i].p != ht[i - 1].p) hb_ += ht[i].b;
+            free(ht);
+        }
         MLOG("pool tables: %llu calls, whole walks %llu (%.0f ms), buffers %llu; entries looked up again: registrations %llu, retired %llu (late, deferred behind the unpinning submission %llu), read by a shader %llu, left out %llu; %.0f ms in all; %u IDs read by a shader (%llu MB), %u left out, allocated %llu MB; made only once a shader read the dummy %llu (+%llu since the last line); pool-held (finalized, a registration still names them) %u, %llu MB of own storage made now, %llu let go by idle reclaim (%llu MB) so far",
              (unsigned long long)g_pool_calls, (unsigned long long)g_pool_walks, g_pool_walk_ms, (unsigned long long)g_pool_made, (unsigned long long)g_pool_upd_dirty, (unsigned long long)g_pool_upd_ret, (unsigned long long)atomic_load(&g_unpin_late),
              (unsigned long long)g_pool_upd_seen, (unsigned long long)g_pool_upd_left, g_pool_ms, nseen, (unsigned long long)(bseen >> 20), g_pleft.n, (unsigned long long)(g_dev.currentAllocatedSize >> 20),
