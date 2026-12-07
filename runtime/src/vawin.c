@@ -1124,7 +1124,8 @@ static int mig_collect_segs(uint64_t cl, uint64_t ch, int want_file, mig_seg *se
         a = r + sz;
         if (hi <= lo) continue;
         // 绝不碰代码页或真正共享别名（vm_remap / SM_TRUESHARED）
-        if ((info.protection & VM_PROT_EXECUTE) || (info.max_protection & VM_PROT_EXECUTE)) { *why = 1; return -1; }
+        // Darwin 上 mmap(PROT_NONE, MAP_ANON) 默认 max_protection 含 VM_PROT_EXECUTE，只查当前 protection，否则会跳过全部数据块（12-07 真机 710/710 跳过）
+        if (info.protection & VM_PROT_EXECUTE) { *why = 1; return -1; }
         if (info.protection == VM_PROT_NONE) {
             if (n >= max_segs) { *why = 0; return -1; }
             segs[n++] = (mig_seg){lo, hi, MIG_NONE};
