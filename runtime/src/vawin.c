@@ -1049,6 +1049,11 @@ static void budget_adapt_now(uint64_t max_grow) {
     uint64_t av = atomic_load(&g_flip_avail_test);
 #ifdef __IPHONE_OS_VERSION_MIN_REQUIRED
     if (!av) av = os_proc_available_memory();
+    task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+    uint64_t cmpr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? (uint64_t)vi.compressed : 0;
+    // 内核压缩超过 1536 MB 时系统已在压匿名页（即使 os_proc_available_memory 仍虚高）：不再上调预算；超过 2048 MB 主动收紧让冷块去文件
+    if (cmpr > (2048ull << 20) && av > (512ull << 20)) av = 512ull << 20;
+    else if (cmpr > (1536ull << 20) && max_grow) max_grow = 0;
 #endif
     if (!av) return;
     uint64_t cap = g_budget_cap;
@@ -1131,7 +1136,9 @@ static int mig_collect_segs(uint64_t cl, uint64_t ch, int want_file, mig_seg *se
             segs[n++] = (mig_seg){lo, hi, MIG_NONE};
             continue;
         }
-        if (info.share_mode == SM_TRUESHARED || info.share_mode == SM_SHARED_ALIASED) { *why = 4; return -1; }
+        if (info.share_mode == SM_SHARED_ALIASED) { *why = 4; return -1; }
+        // Darwin 上 MAP_SHARED 文件块缺页后 vm_region_recurse_64 报 SM_TRUESHARED：提升（want_file && external_pager）时放行，降级/匿名仍拒
+        if (info.share_mode == SM_TRUESHARED && !(want_file && info.external_pager)) { *why = 4; return -1; }
         // 已在目标后备里的子段（例如文件块里原本就匿名的段、或匿名块里已在文件的段）：原地保留不搬，不再整块拒迁
         if (want_file && !info.external_pager) {
             if (n >= max_segs) { *why = 0; return -1; }
