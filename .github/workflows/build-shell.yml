@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   shell:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -40,6 +40,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           # gal_helpers 的 .metallib 要 Metal 编译器；组件没装也能先编 C，失败了看下面哪一步红
           xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: 对齐 SDK 主版本（托管镜像只有 Xcode 26.x / iPhoneOS 26.5，仓库钉的是 27）
+        run: |
+          sed -i '' 's/^IPHONEOS_SDK_MAJOR=.*/IPHONEOS_SDK_MAJOR=26/' tools/toolchain.env
+          sed -i '' 's/^TVOS_SDK_MAJOR=.*/TVOS_SDK_MAJOR=26/' tools/toolchain.env
+          grep -n 'SDK_MAJOR' tools/toolchain.env
+          git -c user.name=ci -c user.email=ci@local commit -am 'ci: align SDK major with hosted runner' || true
 
       - name: Python 依赖（改写器 + 字体）
         run: |
