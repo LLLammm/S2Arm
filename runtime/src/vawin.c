@@ -1051,9 +1051,10 @@ static void budget_adapt_now(uint64_t max_grow) {
     if (!av) av = os_proc_available_memory();
     task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
     uint64_t cmpr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? (uint64_t)vi.compressed : 0;
-    // 内核压缩超过 1536 MB 时系统已在压匿名页（即使 os_proc_available_memory 仍虚高）：不再上调预算；超过 2048 MB 主动收紧让冷块去文件
-    if (cmpr > (2048ull << 20) && av > (512ull << 20)) av = 512ull << 20;
-    else if (cmpr > (1536ull << 20) && max_grow) max_grow = 0;
+    // 内核压缩超过 1536 MB 时系统已在压匿名页：不再上调预算。只禁上调、不压低余量读数：
+    //   12-08 真机 75fd570d3 把 av 压成 512 MB 后预算 186 步降到 17 MB（冷降级只成 39 块，其余块是 GPU 零拷贝别名、拒迁），
+    //   结果只是新放开的块全进文件，读盘 13.7 GB / 15 分钟，没有换到匿名实占下降
+    if (cmpr > (1536ull << 20) && max_grow) max_grow = 0;
 #endif
     if (!av) return;
     uint64_t cap = g_budget_cap;
