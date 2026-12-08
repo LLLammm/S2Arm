@@ -142,12 +142,19 @@ uint64_t s2a_guest_budget_adapt(uint64_t cur, uint64_t used, uint64_t avail, uin
         uint64_t spare = avail - grow_floor;
         uint64_t add = spare < max_grow ? spare : max_grow;
         add = (add / step) * step;
-        if (!add && spare >= step) add = step;
+        if (!add && max_grow && spare >= step) add = step;
         uint64_t next = cur + add;
         if (next > cap) next = cap;
         return next > cur ? next : cur;
     }
     return cur;
+}
+// 压缩内存高时只阻止预算增长，不能把真实系统余量改成估算值，否则会触发逐块降级并制造文件后备读盘。
+uint64_t s2a_guest_budget_adapt_compressed(uint64_t cur, uint64_t used, uint64_t avail, uint64_t compressed,
+                                           uint64_t cap, uint64_t grow_floor, uint64_t shrink_floor,
+                                           uint64_t max_grow, uint64_t step) {
+    if (compressed > (1536ull << 20) && max_grow) max_grow = 0;
+    return s2a_guest_budget_adapt(cur, used, avail, cap, grow_floor, shrink_floor, max_grow, step);
 }
 // 开不开（纯函数，t_guest_file_auto 测）：e = S2A_GUEST_FILE；pool = 本款应用内存池；room = 起局时离系统给本进程的内存上限还剩多少（os_proc_available_memory，
 //   0 = 不知道上限，Mac 恒传 0）；host = 宿主自身开销估计；margin = 余量。设了按设的（"0" 关、其余开）；没设 → 上限已知且「池 + 宿主开销 + 余量」装不下才开。
@@ -1047,14 +1054,14 @@ static int gchunk_to_file(uint64_t i, int with_carve) {
 static void budget_adapt_now(uint64_t max_grow) {
     if (g_budget_explicit || g_gwhole || g_gfd < 0 || !g_gchunk) return;
     uint64_t av = atomic_load(&g_flip_avail_test);
+    uint64_t cmpr = 0;
 #ifdef __IPHONE_OS_VERSION_MIN_REQUIRED
     if (!av) av = os_proc_available_memory();
     task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
-    uint64_t cmpr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? (uint64_t)vi.compressed : 0;
+    cmpr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? (uint64_t)vi.compressed : 0;
     // 内核压缩超过 1536 MB 时系统已在压匿名页：不再上调预算。只禁上调、不压低余量读数：
     //   12-08 真机 75fd570d3 把 av 压成 512 MB 后预算 186 步降到 17 MB（冷降级只成 39 块，其余块是 GPU 零拷贝别名、拒迁），
     //   结果只是新放开的块全进文件，读盘 13.7 GB / 15 分钟，没有换到匿名实占下降
-    if (cmpr > (1536ull << 20) && max_grow) max_grow = 0;
 #endif
     if (!av) return;
     uint64_t cap = g_budget_cap;
@@ -1068,7 +1075,7 @@ static void budget_adapt_now(uint64_t max_grow) {
     uint64_t eff_grow = g_host_peak > 0 ? max_grow : 0;   // 开局未测到宿主实占前只许收紧、不许上调
     pthread_mutex_lock(&g_gchunk_mu);
     uint64_t old = g_anon_budget;
-    uint64_t next = s2a_guest_budget_adapt(old, g_anon_used, av, cap, grow_fl, shrink_fl, eff_grow, GCHUNK);
+    uint64_t next = s2a_guest_budget_adapt_compressed(old, g_anon_used, av, cmpr, cap, grow_fl, shrink_fl, eff_grow, GCHUNK);
     if (next != old) {
         g_anon_budget = next;
         pthread_mutex_unlock(&g_gchunk_mu);

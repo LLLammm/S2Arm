@@ -52,6 +52,9 @@ uint64_t s2a_guest_overflow_budget_ios(const char *e, uint64_t room, uint64_t ma
 uint64_t s2a_guest_phys_cap(uint64_t phys, uint64_t host, uint64_t reserve);
 uint64_t s2a_guest_budget_adapt(uint64_t cur, uint64_t used, uint64_t avail, uint64_t cap,
                                 uint64_t grow_floor, uint64_t shrink_floor, uint64_t max_grow, uint64_t step);
+uint64_t s2a_guest_budget_adapt_compressed(uint64_t cur, uint64_t used, uint64_t avail, uint64_t compressed,
+                                           uint64_t cap, uint64_t grow_floor, uint64_t shrink_floor,
+                                           uint64_t max_grow, uint64_t step);
 int s2a_guest_demote_chunk(uint64_t i);
 void s2a_guest_promote_range(uint64_t a, uint64_t n);
 int s2a_guest_budget_rec_read(uint64_t *b, uint64_t *hmin); void s2a_guest_budget_note(uint64_t avail);
@@ -342,6 +345,12 @@ int main(void) {
               "⑱ 余量未知（0）：保持不变");
         CHECK(s2a_guest_budget_adapt(5984 * MB, 5984 * MB, 2800 * MB, 6000 * MB, 1536 * MB, 1024 * MB, 128 * MB, GCH) == 6000 * MB,
               "⑱ 上调不超过 cap（6000 MB）");
+        CHECK(s2a_guest_budget_adapt_compressed(5937 * MB, 5937 * MB, 7887 * MB, 2049 * MB,
+                                                7000 * MB, 2560 * MB, 1792 * MB, 1024 * MB, GCH) == 5937 * MB,
+              "⑱ 压缩内存超过 1536 MB 只阻止预算上调，不压低 7887 MB 实际余量触发降级");
+        CHECK(s2a_guest_budget_adapt_compressed(5937 * MB, 5937 * MB, 512 * MB, 2049 * MB,
+                                                7000 * MB, 2560 * MB, 1792 * MB, 1024 * MB, GCH) == 5905 * MB,
+              "⑱ 实际余量低于 1792 MB 时，即使压缩内存高仍按真实余量收紧 32 MB");
         // ⑰ 释放回收：重置后预算 64 MB（2 块），先放开 A、B（满 64 MB），整块还掉 A 后再放开 C 应仍分到匿名
         s2a_window_session_reset();
         int a0 = open_write(A, 32 * MB, 0x12), b0 = open_write(B, 32 * MB, 0x34);
