@@ -8259,7 +8259,10 @@ void nvn_be_tex_release(tex_t *t) {
         nvn_hm_put(&g_pool_held, &t->serial, (void *)1);
         // as a finalize always did: the IDs' cached views resolve again (tex_by_id view_ser), so a remapped sparse texture is checked against its page table. A buffer texture is never
         //   sparse and its view is shared by (pool, memory, descriptor) (g_tbuf_views): bumping here rebuilt the pool tables at every transient buffer-texture serial (#2293)
-        if (t->d.target != NVN_TEXTURE_TARGET_BUFFER) g_ser_gen++;
+        // Only sparse / virtual-pool textures can be remapped after finalize (t_nvn_tex_finalize.sh): non-sparse textures stay live in g_by_serial under g_pool_held,
+        // so bumping g_ser_gen for non-sparse transient targets rebuilt pool_seen_word 3M+ times (3.6 s submit CPU) on Switch 2 titles with ~10k pool-held entries.
+        int is_sparse = (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || (t->pool && nvn_sparse_pool(t->pool));
+        if (is_sparse && t->d.target != NVN_TEXTURE_TARGET_BUFFER) g_ser_gen++;
         pthread_mutex_unlock(&g_smu);
         mtl_vc_drop(t->serial);   //   (pkg_sparse_clean) instead of reading what its old mapping held (t_nvn_tex_finalize remap: 73, read 255); the texture itself stays
         // S2Arm widen: its render-target registration goes as at any finalize (after the next submission replays), not with the pool hold. 12-05 D-G632: a game that
@@ -14789,7 +14792,7 @@ static void cloud_od_bump(const char *vk, const char *fk) {
     if (n <= 0) return;
     uint64_t total = atomic_fetch_add(&g_cd_built, (uint64_t)n) + (uint64_t)n, before = total - (uint64_t)n;
     if (!before || (before ^ total) > before) MLOG("pipeline prewarm: cloud seed on demand: %llu lines handed to the background so far (the game registered their shader pairs)", (unsigned long long)total);
-    for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+    for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; warm_yield(); if (!dm_gfx_session_stopping()) warm_task(t); } }); }
 }
 // ios/cloud_seed.m：云端种子写好时调（多款容器别的款不算）。开局前到的 warm_start 自己读；起局后才到的在这里读成按需表
 __attribute__((visibility("default"))) void s2a_warm_cloud_arrived(const char *path) {

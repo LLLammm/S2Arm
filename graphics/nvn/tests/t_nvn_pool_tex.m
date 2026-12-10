@@ -900,6 +900,23 @@ int main(void) { @autoreleasepool {
                    (unsigned long long)(sng1 - sng0), (unsigned long long)(sng3 - sng1), (unsigned long long)upd_after_new, (unsigned long long)upd_after_rep,
                    tab398_before == hdum && e398 == mt398.gpuResourceID._impl, (unsigned long long)(sg4 - sg0), e397 == mt397b.gpuResourceID._impl);
         }
+        // ㉙ 非稀疏池持贴图收尾（nvn_be_tex_release held==1）不抬 g_ser_gen，避免每帧把 pool_seen_word 活跃贴图全量踢出快路径；稀疏贴图照旧抬 g_ser_gen
+        {
+            atomic_fetch_add(&g_cur_frame, 1); pool_walk_frame(); g_walk_spent = 0; g_live_spent = 0; g_walk_req = 0;
+            texture(399, 4, 4, 0);
+            uint64_t g0 = g_ser_gen;
+            tex_t t399 = texs[399];
+            nvn_be_tex_release(&t399);
+            uint64_t g1 = g_ser_gen;
+            texture(405, 4, 4, 0);
+            uint64_t g2 = g_ser_gen;
+            tex_t t405 = texs[405]; t405.d.flags |= NVN_TEXTURE_FLAGS_SPARSE;
+            nvn_be_tex_release(&t405);
+            uint64_t g3 = g_ser_gen;
+            VERIFY(g1 == g0 && g3 > g2,
+                   "㉙ pool-held 收尾：非稀疏 g_ser_gen %llu→%llu（期望不变），稀疏 %llu→%llu（期望递增）",
+                   (unsigned long long)g0, (unsigned long long)g1, (unsigned long long)g2, (unsigned long long)g3);
+        }
     printf("%s t_nvn_pool_tex：%u 项，%u 项失败（追不到槽的句柄按编号读池：池表 + 已读位图 + 未写渲染目标不建 + 小贴图预建 + 表复用）\n", fails ? "✗" : "✓", checks, fails);
     return fails != 0;
 } }
