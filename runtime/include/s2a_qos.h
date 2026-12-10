@@ -18,6 +18,8 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <dispatch/dispatch.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef enum {
     S2A_QOS_GAME_MAIN,         // 游戏主线程（runtime/src/thread.c）：USER_INTERACTIVE（S2A_GAME_MAIN_QOS 可改，能耗对照用）
@@ -44,7 +46,15 @@ typedef enum {
 } s2a_qos_role;
 
 static inline int s2a_qos_perf_cores(void);
+// 能效核模式（S2A_ECORE=1）：强制所有线程使用 QOS_CLASS_UTILITY，交 XNU 调度器优先排到能效核（小核），
+// 并在 hle_nvn.c / nvn_mtl.m 跳过 THREAD_TIME_CONSTRAINT_POLICY（免得实时声明强行把线程钉在性能核顶高频烧电）。
+// 每次现读环境（仅在线程创建 / 队列初始化 / 设置重载时调，不在热路径），多款容器同进程切开关重启游戏立即生效。
+static inline int s2a_qos_ecore(void) {
+    const char *e = getenv("S2A_ECORE");
+    return e && !strcmp(e, "1");
+}
 static inline qos_class_t s2a_qos(s2a_qos_role r) {
+    if (s2a_qos_ecore()) return QOS_CLASS_UTILITY;
     switch (r) {
     case S2A_QOS_GAME_MAIN: case S2A_QOS_SUBMIT: case S2A_QOS_ENCODE: case S2A_QOS_UB_COPY: case S2A_QOS_PRESENT:
     case S2A_QOS_MTL_FEEDBACK: case S2A_QOS_PREEMPT_WATCHDOG: case S2A_QOS_INPUT:

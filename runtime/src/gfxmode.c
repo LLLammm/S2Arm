@@ -150,12 +150,18 @@ static void decide(void) {
     //   等事件的游戏线程整帧被拖长（11-14 报告：安静环境 44 个慢帧 93% 为游戏线程离 CPU 等事件；基线环境 1227 次 interval 翻转 / 26.7 分钟）。
     //   显式给的 S2A_AUDIO_SCHED 照用
     if (mode == S2A_GFX_DIRECT && !getenv("S2A_AUDIO_SCHED")) {
-        int on_battery = 1;   // 掌机 / 安卓 / 读不到电源：照旧 interactive
+        const char *ec = getenv("S2A_ECORE");
+        if (ec && !strcmp(ec, "1")) {
+            if (!setenv("S2A_AUDIO_SCHED", "utility", 0)) g_default_audio_sched = 1;
+            LOG("音频调度缺省：utility（S2A_ECORE=1 能效核模式）");
+        } else {
+            int on_battery = 1;   // 掌机 / 安卓 / 读不到电源：照旧 interactive
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
-        on_battery = s2a_mac_on_battery();
+            on_battery = s2a_mac_on_battery();
 #endif
-        if (!on_battery) LOG("音频调度缺省：实时（插电 / 无电池的 Mac）");
-        else if (!setenv("S2A_AUDIO_SCHED", "interactive", 0)) g_default_audio_sched = 1;
+            if (!on_battery) LOG("音频调度缺省：实时（插电 / 无电池的 Mac）");
+            else if (!setenv("S2A_AUDIO_SCHED", "interactive", 0)) g_default_audio_sched = 1;
+        }
     }
     atomic_store(&g_mode, mode);
 }
@@ -180,7 +186,7 @@ int s2a_gfx_mode(void) {
 void s2a_gfx_mode_session_reset(void) {
     pthread_mutex_lock(&g_mode_mu);
     const char *audio = getenv("S2A_AUDIO_SCHED");
-    if (g_default_audio_sched && audio && !strcmp(audio, "interactive")) unsetenv("S2A_AUDIO_SCHED");
+    if (g_default_audio_sched && audio && (!strcmp(audio, "interactive") || !strcmp(audio, "utility"))) unsetenv("S2A_AUDIO_SCHED");
     g_default_audio_sched = 0;
     g_lib = "";
     // 旧会话全部停止后立即在同一把锁下重决策，避免 UI 首次查询抢先落定。

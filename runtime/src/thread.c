@@ -944,23 +944,22 @@ static int perf_cores(void) { return s2a_qos_perf_cores(); }   // 判法在 s2a_
 // 游戏主线程 QoS（S2A_GAME_MAIN_QOS=interactive|initiated|utility，缺省 interactive）：能耗对照用（10-20 测试设备2 动森整机录像主线程 98% 在性能核；
 // 同包交替量瓦数 / 帧率，帧率能耗线 S2A_GPU_QOS 同口径）
 static qos_class_t main_qos(void) {
-    static qos_class_t q; if (q) return q;
-    const char *v = getenv("S2A_GAME_MAIN_QOS"); q = s2a_qos(S2A_QOS_GAME_MAIN);   // 缺省按全进程一张表（runtime/include/s2a_qos.h）
-    if (v && !strcmp(v, "initiated")) q = QOS_CLASS_USER_INITIATED;
+    const char *v = getenv("S2A_GAME_MAIN_QOS"); qos_class_t q = s2a_qos(S2A_QOS_GAME_MAIN);   // 缺省按全进程一张表（runtime/include/s2a_qos.h；S2A_ECORE=1 时为 UTILITY）
+    if (v && !strcmp(v, "interactive")) q = QOS_CLASS_USER_INTERACTIVE;
+    else if (v && !strcmp(v, "initiated")) q = QOS_CLASS_USER_INITIATED;
     else if (v && !strcmp(v, "utility")) q = QOS_CLASS_UTILITY;
-    else if (v && *v && strcmp(v, "interactive")) LOG("【红】S2A_GAME_MAIN_QOS=%s 不认（只认 interactive / initiated / utility），按 interactive", v);
+    else if (v && *v) { static _Atomic int bad; if (!atomic_exchange(&bad, 1)) LOG("【红】S2A_GAME_MAIN_QOS=%s 不认（只认 interactive / initiated / utility），按缺省", v); }
     return q;
 }
 // 其余游戏线程 QoS 覆盖（S2A_GUEST_QOS=interactive|initiated|utility，缺省不设 = 按性能核数定）：10-23 暗黑3 真机条件变量交接
 //   「唤醒 → 回到游戏」有 0.056% 拖到 1–3 ms（和 Mac 同量级），疑为 iPhone 上 USER_INITIATED 的被唤醒线程排在 USER_INTERACTIVE 线程后面；同包 A/B 用
 static qos_class_t other_qos(void) {
-    static qos_class_t q; static int done; if (done) return q;
-    const char *v = getenv("S2A_GUEST_QOS"); q = QOS_CLASS_UNSPECIFIED;
+    const char *v = getenv("S2A_GUEST_QOS"); qos_class_t q = QOS_CLASS_UNSPECIFIED;
     if (v && !strcmp(v, "interactive")) q = QOS_CLASS_USER_INTERACTIVE;
     else if (v && !strcmp(v, "initiated")) q = QOS_CLASS_USER_INITIATED;
     else if (v && !strcmp(v, "utility")) q = QOS_CLASS_UTILITY;
-    else if (v && *v) LOG("【红】S2A_GUEST_QOS=%s 不认（只认 interactive / initiated / utility），按缺省", v);
-    done = 1; return q;
+    else if (v && *v) { static _Atomic int bad; if (!atomic_exchange(&bad, 1)) LOG("【红】S2A_GUEST_QOS=%s 不认（只认 interactive / initiated / utility），按缺省", v); }
+    return q;
 }
 // 核掩码只给 3 号核的游戏线程降 UTILITY：v0.3.1 起缺省关（S2A_SYSCORE_QOS=utility 才开旧行为）。
 //   11-12 一款 Switch 2 游戏 0400486024DEC000（M5 Max）：游戏把工作线程挪到 3 号核再挪回，宿主跟着在 USER_INTERACTIVE / UTILITY 之间切，
@@ -1315,7 +1314,7 @@ uint32_t s2a_thread_main_init(void) {
 #if defined(__APPLE__)
     atomic_store(&g_join_verified, 0);
     atomic_fetch_add(&g_live_threads, 1);
-    LOG("线程调度档：性能核 %d 个 → 游戏主线程 %s，其余游戏线程 %s", perf_cores(), main_qos() == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : main_qos() == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY", guest_qos(0, 7) == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : guest_qos(0, 7) == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY");
+    LOG("线程调度档：性能核 %d 个%s → 游戏主线程 %s，其余游戏线程 %s", perf_cores(), s2a_qos_ecore() ? "（S2A_ECORE=1 能效核模式）" : "", main_qos() == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : main_qos() == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY", guest_qos(0, 7) == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : guest_qos(0, 7) == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY");
     { const char *v = getenv("S2A_SYSCORE_QOS"); LOG("线程调度档：核掩码只含 3 号核的游戏线程 %s（%s）", syscore_utility() ? "UTILITY" : "与其余游戏线程同档", v && (!strcmp(v, "utility") || !strcmp(v, "same")) ? "S2A_SYSCORE_QOS 强制" : perf_cores() >= 4 ? "性能核 ≥ 4 缺省" : "性能核不足 4 个缺省"); }
 #endif
     return t->handle;

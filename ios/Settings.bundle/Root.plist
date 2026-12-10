@@ -30,6 +30,16 @@
         </dict>
         <dict>
             <key>Type</key>
+            <string>PSToggleSwitchSpecifier</string>
+            <key>Title</key>
+            <string>Efficiency Cores Only</string>
+            <key>Key</key>
+            <string>S2AEcoreMode</string>
+            <key>DefaultValue</key>
+            <false/>
+        </dict>
+        <dict>
+            <key>Type</key>
             <string>PSGroupSpecifier</string>
             <key>Title</key>
             <string>Graphics (Restart the Game to Apply)</string>

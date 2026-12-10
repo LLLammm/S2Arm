@@ -2043,6 +2043,11 @@ int main(void) {
         CHECK(s2a_test_guest_qos(0, 1ull << 3) == QOS_CLASS_UTILITY, "S2A_SYSCORE_QOS=utility：3 号核线程应为 UTILITY，实 %#x", s2a_test_guest_qos(0, 1ull << 3));
         CHECK(s2a_test_guest_qos(0, 0x7) == other, "S2A_SYSCORE_QOS=utility 不该动别的核掩码（%#x），实 %#x", other, s2a_test_guest_qos(0, 0x7));
         unsetenv("S2A_SYSCORE_QOS");
+        setenv("S2A_ECORE", "1", 1); unsetenv("S2A_GAME_MAIN_QOS"); unsetenv("S2A_GUEST_QOS");
+        CHECK(s2a_test_guest_qos(1, 0x7) == QOS_CLASS_UTILITY, "S2A_ECORE=1：游戏主线程应为 UTILITY，实 %#x", s2a_test_guest_qos(1, 0x7));
+        CHECK(s2a_test_guest_qos(0, 0x7) == QOS_CLASS_UTILITY, "S2A_ECORE=1：其余游戏线程应为 UTILITY，实 %#x", s2a_test_guest_qos(0, 0x7));
+        unsetenv("S2A_ECORE");
+        CHECK(s2a_test_guest_qos(1, 0x7) == QOS_CLASS_USER_INTERACTIVE, "取消 S2A_ECORE 后游戏主线程应恢复 USER_INTERACTIVE，实 %#x", s2a_test_guest_qos(1, 0x7));
     }
     {   // SleepThread 按时醒（10-25 数码宝贝断续：utility QoS 下 nanosleep 睡 31 ms 平均多睡 103 ms）：本线程降 utility，睡 30 ms，
         //   判挂的定时器（见 timer_ok）；实测多睡只报数。放最后：本线程 QoS 改了不影响前面各例

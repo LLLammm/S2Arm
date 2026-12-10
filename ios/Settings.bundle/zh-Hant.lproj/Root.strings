@@ -2,6 +2,7 @@
 "Switch Mode (Restart the Game to Apply)" = "Switch 模式（變更後需重新啟動遊戲）";
 "Docked mode is how the Switch runs in its dock; when off, Handheld mode is used. The actual resolution and quality are up to the game; this is set separately from the compatible / high-performance run mode. Takes effect on next launch." = "TV 模式對應 Switch 接上底座時的模式，關閉時使用手提模式。實際解析度和畫質由遊戲決定；與相容 / 高效能執行模式分開設定。下次啟動時生效。";
 "Docked Mode" = "TV 模式";
+"Efficiency Cores Only" = "節能核心模式（小核執行）";
 "Graphics (Restart the Game to Apply)" = "畫面（變更後需重新啟動遊戲）";
 "Scales relative to the game’s current render size and keeps widescreen. A lower scale reduces graphics load; a higher scale improves sharpness but uses more power and memory. Some textures are still processed at the game’s original size." = "以遊戲目前的渲染尺寸為基準縮放，保留現有寬螢幕。降低倍率可減輕圖形負載；提高倍率可改善清晰度，但也會增加耗電量和記憶體用量。部分材質仍會以遊戲原始尺寸處理。";
 "Render Resolution Scale" = "渲染解析度倍率";

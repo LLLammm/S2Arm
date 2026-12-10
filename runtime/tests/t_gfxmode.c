@@ -108,6 +108,18 @@ int main(void) {
       }
       int st = 0; waitpid(c, &st, 0);
       if (!WIFEXITED(st) || WEXITSTATUS(st)) fails++; else printf("  ✓ 插电 / 无电池的 Mac 直连局：不补 S2A_AUDIO_SCHED（实时缺省），日志写明\n"); }
+    { fflush(stdout); pid_t c = fork();
+      if (!c) {
+          char lf[600], buf[4096] = ""; snprintf(lf, sizeof lf, "%s/log_ecore.txt", g_dir); int fd = open(lf, O_RDWR | O_CREAT | O_TRUNC, 0644); g_s2a_logfd = fd;
+          setenv("S2A_GFX", "direct", 1); setenv("S2A_ECORE", "1", 1); unsetenv("S2A_AUDIO_SCHED");
+          int m = s2a_gfx_mode(); ssize_t n = pread(fd, buf, sizeof buf - 1, 0); if (n > 0) buf[n] = 0;
+          const char *as = getenv("S2A_AUDIO_SCHED");
+          int ok = m == S2A_GFX_DIRECT && as && !strcmp(as, "utility") && strstr(buf, "S2A_ECORE=1");
+          if (!ok) printf("✗ S2A_ECORE=1 直连局：期望 S2A_AUDIO_SCHED=utility，实际模式 %d、AUDIO=%s；日志「%s」\n", m, as ? as : "(无)", buf);
+          fflush(stdout); _exit(ok ? 0 : 1);
+      }
+      int st = 0; waitpid(c, &st, 0);
+      if (!WIFEXITED(st) || WEXITSTATUS(st)) fails++; else printf("  ✓ S2A_ECORE=1 直连局：自动补 S2A_AUDIO_SCHED=utility\n"); }
     // 直连缺省省电组合：没设的补 S2A_AUDIO_SCHED=interactive（10-30 起不再补 DM_RT=0：出图线程照常声明实时）；游戏线程 QoS 不再补（10-26 起主线程不设 = thread.c 缺省 interactive），显式给的（S2A_GUEST_QOS=interactive）照用。模式每进程只定一次，故放在最前
     setenv("S2A_GFX", "direct", 1); unsetenv("DM_RT"); unsetenv("S2A_GAME_MAIN_QOS"); unsetenv("S2A_AUDIO_SCHED"); setenv("S2A_GUEST_QOS", "interactive", 1);
     { int m = s2a_gfx_mode(); const char *rt = getenv("DM_RT"), *mq = getenv("S2A_GAME_MAIN_QOS"), *gq = getenv("S2A_GUEST_QOS"), *as = getenv("S2A_AUDIO_SCHED");

@@ -4116,7 +4116,15 @@ static void slow_emit(uint64_t f) {
 // a real-time thread that exceeds its declared computation gets demoted by the system, and the performance controller also sets frequency from the declaration (this declaration is how the system learns the frame deadline and the workload).
 // DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the larger of 1.25 × the p90 and 1.1 × the peak of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
-static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
+static int ecore_env_on(void) { const char *e = getenv("S2A_ECORE"); return e && !strcmp(e, "1"); }
+static int rt_on(void) {
+    static _Atomic int last_v = -1;
+    const char *e = getenv("DM_RT");
+    int v = e ? (strcmp(e, "0") != 0) : !ecore_env_on();
+    if (atomic_exchange(&last_v, v) != v && !v)
+        LOG("[nvn] %s: the present thread gets no time-constraint policy (QoS only)", e ? "DM_RT=0" : "S2A_ECORE=1 (E-core mode)");
+    return v;
+}
 static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
     if (!rt_on() || g_rt_off) return;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
@@ -4195,7 +4203,13 @@ static void rt_comp_tick(uint64_t period_ns) {
 //   要和功耗一起读：10-30 帧间隔工作组 all 档同样把线程推上性能核，60 帧不变而整机 1.69 → 2.47 W
 static _Thread_local struct { uint64_t frame, c0; double win[120], decl; int n; } t_rts;
 static void rt_work_tick(int who) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_RT_SUBMIT"); on = e ? atoi(e) & 3 : (TARGET_OS_IPHONE ? 3 : 0); if (on) LOG("[nvn] DM_RT_SUBMIT=%d: the time-constraint policy also goes to the %s", on, on == 3 ? "submit and encode threads" : on == 1 ? "submit thread" : "encode thread"); }
+    static _Atomic int last_on = -1;
+    const char *e = getenv("DM_RT_SUBMIT");
+    int on = e ? (atoi(e) & 3) : (ecore_env_on() ? 0 : (TARGET_OS_IPHONE ? 3 : 0));
+    if (atomic_exchange(&last_on, on) != on) {
+        if (on) LOG("[nvn] DM_RT_SUBMIT=%d: the time-constraint policy also goes to the %s", on, on == 3 ? "submit and encode threads" : on == 1 ? "submit thread" : "encode thread");
+        else if (!e && ecore_env_on()) LOG("[nvn] S2A_ECORE=1: submit and encode threads skip time-constraint policy (E-core mode)");
+    }
     if (!(on & who) || g_rt_period_ms <= 0 || atomic_load(&g_rt_port) == pthread_mach_thread_np(pthread_self())) return;
     uint64_t f = dm_nvn_frame_count(), c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     if (!t_rts.frame) { t_rts.frame = f; t_rts.c0 = c; return; }

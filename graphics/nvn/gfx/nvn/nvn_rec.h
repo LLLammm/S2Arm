@@ -122,7 +122,7 @@ static inline int rec_on(void) {
 static pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rb_work = PTHREAD_COND_INITIALIZER, g_rb_idle = PTHREAD_COND_INITIALIZER;
 static rec_blk *g_rb_cur, *g_rb_head, *g_rb_tail, *g_rb_free;   // the submit thread's open block; blocks waiting for the encode thread; empty blocks
-static int g_rb_busy, g_rb_started, g_rb_sleeping;              // the encode thread is working through a block; the thread exists; it waits for work
+static int g_rb_busy, g_rb_started, g_rb_sleeping, g_rb_waiting;   // the encode thread is working through a block; exists; waits for work; submit thread waits in rec_drain
 
 static inline uint64_t rec_obj(id o) { return o ? (uint64_t)(uintptr_t)CFBridgingRetain(o) : 0; }
 static inline id rec_id(uint64_t v) { return (__bridge id)(void *)(uintptr_t)v; }
@@ -260,8 +260,11 @@ void dm_thread_lv_stats(uint64_t out[2][2][2]) { for (int w = 0; w < 2; w++) for
 __attribute__((weak)) void dm_rt_encode_tick(void);
 static void *rec_thread(void *arg) {
     (void)arg; pthread_setname_np("dm-encode");
+    qos_class_t last_qos = s2a_qos(S2A_QOS_ENCODE);
     s2a_qos_set_self(S2A_QOS_ENCODE);
     for (;;) {
+        qos_class_t want_qos = s2a_qos(S2A_QOS_ENCODE);
+        if (want_qos != last_qos) { s2a_qos_set_self(S2A_QOS_ENCODE); last_qos = want_qos; }
         pthread_mutex_lock(&g_rb_mu);
         while (!g_rb_head) { g_rb_sleeping = 1; pthread_cond_wait(&g_rb_work, &g_rb_mu); g_rb_sleeping = 0; }
         rec_blk *b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
@@ -272,7 +275,7 @@ static void *rec_thread(void *arg) {
         if (dm_rt_encode_tick) dm_rt_encode_tick();   // DM_RT_SUBMIT 含 2 时给本线程实时声明（hle_nvn.c rt_work_tick；单测里没有 hle_nvn.c）
         pthread_mutex_lock(&g_rb_mu);
         b->n = 0; b->next = g_rb_free; g_rb_free = b; g_rb_busy = 0;
-        if (!g_rb_head) pthread_cond_broadcast(&g_rb_idle);
+        if (!g_rb_head && g_rb_waiting) pthread_cond_broadcast(&g_rb_idle);
         pthread_mutex_unlock(&g_rb_mu);
     }
     return NULL;
@@ -331,7 +334,11 @@ static void rec_drain(void) {
     if (!g_rb_started) { g_rlane = lane; return; }
     rec_publish();
     pthread_mutex_lock(&g_rb_mu);
-    while (g_rb_head || g_rb_busy) pthread_cond_wait(&g_rb_idle, &g_rb_mu);
+    if (g_rb_head || g_rb_busy) {
+        g_rb_waiting++;
+        while (g_rb_head || g_rb_busy) pthread_cond_wait(&g_rb_idle, &g_rb_mu);
+        g_rb_waiting--;
+    }
     pthread_mutex_unlock(&g_rb_mu);
     g_rlane = lane;
 }

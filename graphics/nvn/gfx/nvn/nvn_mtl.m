@@ -10421,7 +10421,7 @@ static NvShader *shader_load_depth(NSString *pc, int stage, int layer, int depth
             return flight_build(flight, identity, pc, stage, layer, depth_zero);
         }
         int ro = t_refl_only;   // prog_get's reflection-only load (a tensor-core network) goes with it
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_async(s2a_qos_global(S2A_QOS_SHADER_VARIANT), ^{
             os_unfair_lock_lock(&g_shader_lock); flight->builder = pthread_self(); os_unfair_lock_unlock(&g_shader_lock);
             t_refl_only = ro; flight_build(flight, identity, pc, stage, layer, depth_zero); t_refl_only = 0;
         });
@@ -13455,7 +13455,7 @@ static id spec_probe_desc(MTLRenderPipelineDescriptor *d, id<MTLLibrary> vl, id<
 static void spec_probe(MTLRenderPipelineDescriptor *d, NvShader *vs, NvShader *fs) {
     if (@available(macOS 26.0, iOS 26.0, *)) {} else return;
     static dispatch_queue_t q; static id comp; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.specprobe", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.specprobe", s2a_qos_queue_attr(DISPATCH_QUEUE_SERIAL, S2A_QOS_SHADER_VARIANT));
         if (@available(macOS 26.0, iOS 26.0, *)) comp = m4_compiler("two-level build probe"); });
     dispatch_sync(q, ^{ @autoreleasepool { if (@available(macOS 26.0, iOS 26.0, *)) {
         id<MTLLibrary> vl = vs ? vs->plib : nil, fl = fs ? fs->plib : nil;
@@ -13494,7 +13494,7 @@ static void pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs) {   // C
     // The descriptor is made in the block, off the submit thread: picking the fragment entry can specialize it (fs_atms_fn: output types, alpha test; #427), and the draw's wait
     //   (pso_pend_take, fu_take) then counts that time instead of the submit thread spending it before the wait starts (the first-use split showed "built here 0.6 ms" for 90–157 ms)
     dispatch_semaphore_t hold = g_pp_test_hold;
-    FIRST_PEND_IN(); dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ FIRST_PEND_SCOPE;
+    FIRST_PEND_IN(); dispatch_async(s2a_qos_global(S2A_QOS_SHADER_VARIANT), ^{ FIRST_PEND_SCOPE;
         if (hold) { dispatch_semaphore_wait(hold, DISPATCH_TIME_FOREVER); dispatch_semaphore_signal(hold); }
         MTLRenderPipelineDescriptor *d = pso_desc(&kc, vs, fs, nil, 0);
         if (spec_probe_on()) spec_probe(d, vs, fs);   // #1001 diagnostic, off by default
@@ -14595,7 +14595,7 @@ __attribute__((visibility("default"))) void s2a_warm_play_now(void) { atomic_sto
 //   11-06 卡顿线 iPhone 旷野之息冷装同包三臂（b1fd0aa24）：2 路 utility 编完 4819 条 179.7 s、头 2 分钟 3 路 utility 4512 条 159.4 s、
 //   2 路 default 5143 条 45.6 s（系统缓存命中三臂相近 1721 / 1635 / 1589）——utility 被排到能效核是慢的主因，加线程几乎不帮；
 //   同停菜单同时长（约 554 s）的整局整机 3 路 utility 2.35 W / 2 路 default 2.37 W，能耗差 1% 内。首遇现建（user-initiated）仍排在它前面
-#define WARM_BG_QOS QOS_CLASS_DEFAULT
+#define WARM_BG_QOS (s2a_qos_ecore() ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT)
 #ifndef WARM_HOLD_US
 #define WARM_HOLD_US 500000   // 窗外低余量时等多久再看
 #endif
@@ -14633,7 +14633,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     atomic_store(&g_wp_total, lines); atomic_store(&g_wp_phase, WARM_FRONT);
     __block _Atomic long next = 0; __block _Atomic int stop = 0;   // stop：到点放行后满核的准备工人不再领新行（剩下的交后台低优先，见下）
     dispatch_group_t g = dispatch_group_create();
-    for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (int w = 0; w < workers; w++) dispatch_group_async(g, s2a_qos_global(S2A_QOS_SHADER_VARIANT), ^{
         for (;;) { if (atomic_load(&stop)) break; long i = warm_pick(&next, n); if (i < 0 || dm_gfx_session_stopping()) break; WARM_PREPARE_TASK(tasks[(NSUInteger)i]); }
     });
     int shown = 0, late = 0; long seen = -1; uint64_t moved = t0;
@@ -25061,7 +25061,8 @@ static void link_join(void) {
 //   GPU 交帧后 4.7 ms 做完，可那一拍没放出去，上屏晚一整个刷新（第 5509 帧：交帧到上屏 62.6 ms，相邻帧 46 ms）。只有 QoS 的这条线程在低主频下偶尔被晚调度。
 //   周期 = 链接目标帧率的一拍，计算 2 ms（回调实测远小于它），约束 = 一拍：给的是「准时」，不是让它多占核
 static void link_rt_declare(void) {
-    const char *e = getenv("DM_LINK_RT"); if (e && !strcmp(e, "0")) { MLOG("DM_LINK_RT=0: the display link thread gets no time-constraint policy"); return; }
+    const char *e = getenv("DM_LINK_RT");
+    if ((e && !strcmp(e, "0")) || (!e && s2a_qos_ecore())) { MLOG("%s: the display link thread gets no time-constraint policy", e ? "DM_LINK_RT=0" : "S2A_ECORE=1 (E-core mode)"); return; }
     CAFrameRateRange r = link_range(g_link_mode); float hz = r.preferred > 0 ? r.preferred : r.maximum > 0 ? r.maximum : 60;
     uint64_t period_ns = (uint64_t)(1e9 / hz), comp_ns = 2000000ull; if (comp_ns > period_ns / 2) comp_ns = period_ns / 2;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);

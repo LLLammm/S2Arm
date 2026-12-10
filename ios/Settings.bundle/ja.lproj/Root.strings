@@ -2,6 +2,7 @@
 "Switch Mode (Restart the Game to Apply)" = "Switch モード（再起動後に適用）";
 "Docked mode is how the Switch runs in its dock; when off, Handheld mode is used. The actual resolution and quality are up to the game; this is set separately from the compatible / high-performance run mode. Takes effect on next launch." = "ドックモードは Switch がドックに接続されている時のモードです。オフの場合は携帯モードになります。実際の解像度と画質はゲームによって決まります。互換 / 高性能実行モードとは別に設定されます。次回起動時に有効になります。";
 "Docked Mode" = "ドックモード";
+"Efficiency Cores Only" = "高効率コアモード";
 "Graphics (Restart the Game to Apply)" = "グラフィック（再起動後に適用）";
 "Scales relative to the game’s current render size and keeps widescreen. A lower scale reduces graphics load; a higher scale improves sharpness but uses more power and memory. Some textures are still processed at the game’s original size." = "ゲームの現在のレンダリングサイズに対して相対的に拡大縮小し、ワイドスクリーンを維持します。倍率を下げるとグラフィック負荷が軽減され、倍率を上げると鮮明さが向上しますが、消費電力とメモリ使用量が増加します。一部のテクスチャはゲームの元のサイズで処理されます。";
 "Render Resolution Scale" = "レンダリング解像度倍率";
