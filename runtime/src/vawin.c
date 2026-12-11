@@ -57,6 +57,7 @@ static uint64_t g_res;       // 起局时预留的大小（收尾部前的 g_siz
 //   写保护缺页在文件映射上同样是 SIGBUS（同匿名，Mac 实测）。代价：内存紧张时内核把脏页写回闪存（写量 / 帧时待真机量）
 static int g_gfd = -1;
 int s2a_guest_fd(void) { return g_gfd; }
+int s2a_guest_file_active(void) { return g_gfd >= 0; }
 // 溢出模式（11-16，docs/坑记录.md「文件后备改溢出模式」）：判开后不再整段换成文件——整段 MAP_SHARED 时 iOS 持续强制写回脏页（诊断 D-JETP：8 GB iPhone、
 //   池 3285 MB 的一款 Switch 1 游戏每 10 秒写闪存 2–3.5 GB，判开时实占才约 1.4 GB、离上限还剩 6141 MB，客体全放匿名也装得下）。
 //   改为窗口按 GCHUNK 分块，每块在「第一次放开成可读写」时定后备（s2a_guest_commit），定了不再变：已定为匿名的累计 < 预算 → 匿名（保持匿名占位）；
@@ -70,6 +71,7 @@ static uint64_t g_anon_budget, g_anon_used;   // 匿名预算；已定为匿名�
 static pthread_mutex_t g_gchunk_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_cflip;   // 每块一字节：挖区里的块因余量逼近上限改走了文件（s2a_guest_commit 定后备时，见 g_flip_on）= 1；这些块不再按挖区（匿名）对待
 static uint8_t *g_gtouch;   // 每块一字节：游戏放开过（s2a_guest_commit 见过）= 1。心跳记需求（s2a_guest_file_live）只扫这些块（#1842 后续：整段 34 GB 每 10 秒扫一遍）
+static uint64_t g_reclaim_n;   // 局内整块释放回收的匿名块数（日志）
 static int gchunk_alloc(uint8_t st) {
     free(g_gchunk); free(g_gtouch); free(g_cflip); g_gchunk_n = (g_size + GCHUNK - 1) / GCHUNK; g_gchunk = malloc(g_gchunk_n ? g_gchunk_n : 1); g_gtouch = calloc(g_gchunk_n ? g_gchunk_n : 1, 1); g_cflip = calloc(g_gchunk_n ? g_gchunk_n : 1, 1);
     if (!g_gchunk || !g_gtouch || !g_cflip) { free(g_gchunk); free(g_gtouch); free(g_cflip); g_gchunk = NULL; g_gtouch = NULL; g_cflip = NULL; g_gchunk_n = 0; return 0; }
@@ -419,6 +421,12 @@ uint64_t s2a_guest_overflow_budget_ios(const char *e, uint64_t room, uint64_t ma
     if (died) {   // 上局按 rb 的预算被系统收掉：rb − 一步记成天花板（只降不升）；rb 不到一步（整段 / 预算很小时死掉，不是预算的事）不动天花板。
         //   记录不清、不写「0 0」占位：这局照记录算（天花板夹住），心跳照常更新记录
         if (rec && rb >= BUDGET_STEP && (!g_budget_ceil || rb - BUDGET_STEP < g_budget_ceil)) g_budget_ceil = rb - BUDGET_STEP;
+    } else if (have && g_budget_ceil && beats >= GMEM_BEATS_MIN && *pb + GCHUNK >= g_budget_ceil && *ph >= margin + BUDGET_STEP + GCHUNK) {
+        // 解除永久低谷死锁：上局已顶着天花板稳跑满 5 分钟且未死，同时实测最小余量仍比安全余量多出至少一个步长（1 GB），允许按步长试探放宽天花板
+        uint64_t old_ceil = g_budget_ceil, room_cap = room > margin ? room - margin : 0;
+        g_budget_ceil = g_budget_ceil + BUDGET_STEP >= room_cap ? 0 : g_budget_ceil + BUDGET_STEP;
+        LOG("客体内存：上局顶着天花板 %llu MB 稳跑满 5 分钟且余量 %llu MB 充裕，天花板放宽 → %llu MB（0 = 解除）",
+            (unsigned long long)(old_ceil >> 20), (unsigned long long)(*ph >> 20), (unsigned long long)(g_budget_ceil >> 20));
     }
     { const char *v = getenv("S2A_GUEST_FILE_OVERFLOW_HOST_MB"); uint64_t fh = v && *v ? strtoull(v, NULL, 10) << 20 : g_soft_host ? g_soft_host : 4096ull << 20;
       uint64_t bv = s2a_guest_next_budget(e, room, margin, fh, died, have, *pb, *ph, beats >= GMEM_BEATS_MIN, g_budget_ceil, src);
@@ -761,6 +769,18 @@ static void guest_file_map(uint64_t room) {
     uint64_t margin = env_mb("S2A_GUEST_FILE_MARGIN_MB", 512), budget; char why[512];
 #ifdef __IPHONE_OS_VERSION_MIN_REQUIRED   // iOS 有单进程上限：按本机本款实测定（s2a_guest_next_budget）
     { int src = 0; uint64_t pb = 0, ph = 0; budget = s2a_guest_overflow_budget_ios(be, room, margin, g_gfile_died, &src, &pb, &ph);
+      // 防止旧版异常下调把磁盘记录打成极低预算（如 1014 MB）后触发永久低预算死循环：
+      // 若实测仍有充裕余量（ph >= margin + 1024 MB）且未设定显式环境变量，自动回升到 min(3584 MB, room - margin - 2048 MB)
+      if (src == 2 && !g_gfile_died && budget < (2560ull << 20) && ph >= margin + (1024ull << 20)) {
+          uint64_t floor_rec = room > margin + (2048ull << 20) ? room - margin - (2048ull << 20) : 0;
+          if (floor_rec > (3584ull << 20)) floor_rec = 3584ull << 20;
+          if (g_budget_ceil && floor_rec > g_budget_ceil) floor_rec = g_budget_ceil;
+          if (floor_rec > budget) {
+              LOG("客体内存：上局记录预算 %llu MB 过低（实测最小余量 %llu MB），自动回升至 %llu MB 避免开局文件缺页风暴",
+                  (unsigned long long)(budget >> 20), (unsigned long long)(ph >> 20), (unsigned long long)(floor_rec >> 20));
+              budget = floor_rec;
+          }
+      }
       if (src == 0) snprintf(why, sizeof why, "按 S2A_GUEST_FILE_ANON_BUDGET_MB 显式设定");
       else if (src == 2) snprintf(why, sizeof why, "按上局实测余量：上局预算 %llu MB + (上局离上限剩余最小 %llu MB（已按两局起局剩余之差扣过）− 余量 %llu MB) − 一块 %llu MB，上限 剩余 %llu − 余量；"
                                   "上局不到 5 分钟只许收紧、够长每局最多抬 1024 MB，天花板 %llu MB（0 = 没有）",
@@ -776,6 +796,7 @@ static void guest_file_map(uint64_t room) {
       else snprintf(why, sizeof why, "Mac：物理内存 − 预留 %llu MB − 余量 %llu MB − 宿主开销 %llu MB", (unsigned long long)(room >> 20), (unsigned long long)(margin >> 20), (unsigned long long)(host >> 20)); }
 #endif
     g_rec_off = be && *be && !budget;   // 显式设 0 的对照局不写预算记录
+    g_reclaim_n = 0;
     if (!gchunk_alloc(budget ? GC_UNDEC : GC_FILE)) { LOG("【红】客体内存文件后备：块状态表分配失败，照旧用匿名内存"); close(fd); return; }
     if (budget) {   // 溢出模式：窗口保持匿名占位
         g_gwhole = 0; g_anon_budget = budget; g_anon_used = 0; g_gfd = fd;
@@ -1014,7 +1035,9 @@ void s2a_guest_commit(uint64_t a, uint64_t n) {
             if (bad) { static int said; if (said++ < 4) LOG("【红】客体内存文件后备：挖区块 %#llx 改走文件时有 %d 段换不成，那几段照旧匿名（errno=%d）", (unsigned long long)cl, bad, errno); }
             g_cflip[i] = 1; gc_set(i, GC_FILE); g_flip_n++; continue;
         }
-        if (st == GC_CARVE || g_anon_used < g_anon_budget) { g_anon_used += ch - cl; gc_set(i, GC_ANON); continue; }
+        // 物理映射区（GC_CARVE）自带实时余量门控（flip_update），不扣堆区的 g_anon_budget，避免 17 GB 稀疏物理映射区把堆区匿名预算吃光导致热堆全进闪存
+        if (st == GC_CARVE) { gc_set(i, GC_ANON); continue; }
+        if (g_anon_used < g_anon_budget) { g_anon_used += ch - cl; gc_set(i, GC_ANON); continue; }
         int bad = gchunk_to_file(i, 0);
         if (bad) { static int said; if (said++ < 4) LOG("【红】客体内存文件后备：块 %#llx 有 %d 段换不成文件，那几段照旧匿名（errno=%d）", (unsigned long long)cl, bad, errno); }
         gc_set(i, GC_FILE);
@@ -1035,17 +1058,31 @@ static int zero_file_piece(uint64_t lo, uint64_t hi) {
 //   文件块的段不交给调用方用匿名盖：那样块会悄悄变成匿名而状态表仍记文件
 int s2a_guest_zero(uint64_t a, uint64_t n) {
     if (g_gfd < 0 || !g_gchunk || a < g_base || a + n > g_base + g_size || !n) return 0;
-    uint64_t i0 = (a - g_base) / GCHUNK, i1 = (a + n - 1 - g_base) / GCHUNK, i; int any = 0;
-    for (i = i0; i <= i1 && !any; i++) {
-        if (gc_get(i) != GC_FILE) continue;
+    uint64_t i0 = (a - g_base) / GCHUNK, i1 = (a + n - 1 - g_base) / GCHUNK, i; int any = 0, any_reclaim = 0;
+    for (i = i0; i <= i1; i++) {
+        uint8_t st = gc_get(i);
         uint64_t cl, ch; gchunk_span(i, &cl, &ch); uint64_t lo = cl > a ? cl : a, hi = ch < a + n ? ch : a + n;
-        any = !carve_live(i) || !(g_anon_hi > g_anon_lo && lo >= g_anon_lo && hi <= g_anon_hi);   // 整段在挖区里的不算（改走文件的挖区块算）
+        if (st == GC_FILE) {
+            if (!carve_live(i) || !(g_anon_hi > g_anon_lo && lo >= g_anon_lo && hi <= g_anon_hi)) any = 1;   // 整段在挖区里的不算（改走文件的挖区块算）
+        } else if (!g_gwhole && st == GC_ANON && lo == cl && hi == ch) {
+            any_reclaim = 1;   // 仅整块释放时 O(1) 归还匿名额度；子块释放走无锁快路，避免在 #258 内扫 vm_region_64
+        }
     }
-    if (!any) return 0;
+    if (!any && !any_reclaim) return 0;
     pthread_mutex_lock(&g_gchunk_mu); int err = 0;
     for (i = i0; i <= i1 && !err; i++) {
         uint64_t cl, ch; gchunk_span(i, &cl, &ch); uint64_t lo = cl > a ? cl : a, hi = ch < a + n ? ch : a + n;
-        if (g_gchunk[i] != GC_FILE) { err = reserve_hole(lo, hi); continue; }
+        if (g_gchunk[i] != GC_FILE) {
+            err = reserve_hole(lo, hi);
+            if (!err && !g_gwhole && g_gchunk[i] == GC_ANON && lo == cl && hi == ch) {
+                int in_c = carve_live(i) && g_anon_hi > g_anon_lo && cl >= g_anon_lo && ch <= g_anon_hi;
+                if (!in_c) { uint64_t sz = ch - cl; g_anon_used = g_anon_used >= sz ? g_anon_used - sz : 0; }
+                gc_set(i, in_c ? GC_CARVE : GC_UNDEC);
+                if (g_gtouch) __atomic_store_n(&g_gtouch[i], 0, __ATOMIC_RELAXED);
+                g_reclaim_n++;
+            }
+            continue;
+        }
         if (carve_live(i) && g_anon_hi > g_anon_lo && lo < g_anon_hi && hi > g_anon_lo) {   // 挖区那部分换匿名占位，两侧走文件
             uint64_t ml = g_anon_lo > lo ? g_anon_lo : lo, mh = g_anon_hi < hi ? g_anon_hi : hi;
             err = zero_file_piece(lo, ml) || reserve_hole(ml, mh) || zero_file_piece(mh, hi);
@@ -1225,10 +1262,10 @@ void s2a_guest_backing_log(void) {
 #endif
     flip_update();   // 心跳也判一次：余量回升时恢复按匿名
     uint64_t sum[4]; s2a_guest_backing_sum(sum);
-    LOG("[客体后备] %s：匿名块 %llu MB（已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms", g_gwhole ? "整段进文件" : "溢出模式",
+    LOG("[客体后备] %s：匿名块 %llu MB（堆已计 %llu MB / 预算 %llu MB）、文件块 %llu MB、挖区未放开 %llu MB、未定 %llu MB；本局离上限剩余最小 %lld MB（-1 = 没读过）；放开当下判余量 %llu 次、合计 %.3f ms、最长 %.3f ms；整块释放回收 %llu 块", g_gwhole ? "整段进文件" : "溢出模式",
         (unsigned long long)(sum[GC_ANON] >> 20), (unsigned long long)(g_anon_used >> 20), (unsigned long long)(g_anon_budget >> 20),
         (unsigned long long)(sum[GC_FILE] >> 20), (unsigned long long)(sum[GC_CARVE] >> 20), (unsigned long long)(sum[GC_UNDEC] >> 20), g_hmin == UINT64_MAX ? -1ll : (long long)(g_hmin >> 20),
-        (unsigned long long)g_flip_calls, g_flip_ns / 1e6, g_flip_ns_max / 1e6);
+        (unsigned long long)g_flip_calls, g_flip_ns / 1e6, g_flip_ns_max / 1e6, (unsigned long long)g_reclaim_n);
     s2a_guest_heat_log();
     { static uint64_t lp; static int have, logged; uint64_t r = 0, w = 0, p = 0; int ok = !s2a_disk_io(&r, &w, &p);
       uint64_t dp = ok && have && p >= lp ? p - lp : 0; if (ok) { lp = p; have = 1; }
@@ -1275,7 +1312,8 @@ int s2a_window_session_reset(void) {
                 info.protection, info.max_protection, info.user_tag, info.share_mode, depth);
         a = r + sz;
     }
-    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; pthread_mutex_unlock(&g_gchunk_mu);
+    if (ovf) { pthread_mutex_lock(&g_gchunk_mu); memset(g_gchunk, GC_UNDEC, g_gchunk_n); if (g_cflip) memset(g_cflip, 0, g_gchunk_n); g_anon_used = 0; g_anon_lo = g_anon_hi = 0; g_reclaim_n = 0; pthread_mutex_unlock(&g_gchunk_mu);
+        g_hmin = UINT64_MAX; g_host_peak = 0; g_bbeats = 0;
         LOG("重建客体窗口：文件后备溢出模式块状态清回未定、匿名累计清零（预算 %llu MB）", (unsigned long long)(g_anon_budget >> 20)); }
     LOG("%s重建客体窗口：逐段盖完；签名代码页 %d 段 %llu KB 原样留着给新局复用，盖不掉 %d 段", bad ? "【红】" : "", kept, (unsigned long long)(kept_b >> 10), bad);
     return bad ? -1 : 0;

@@ -11,8 +11,12 @@
 //   Metal 驻留集自己把移出的对象留到 commit，④ 只钉住「commit 前活着、之后放掉」这条语义，不单独证明队列
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <pthread.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 
 static unsigned checks, failures;
+static int test_guest_file_active;
+int s2a_guest_file_active(void) { return test_guest_file_active; }
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int ok=!!(c); failures+=!ok; printf("%s ",ok?"✓":"✗"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 // 持锁线程：拿到 g_res_commit_mu 后置 held，一直持着直到测试置 release（不按 300 ms 定时放）；放锁前先置 unlocked
@@ -79,6 +83,28 @@ int main(void) { @autoreleasepool {
         CHECK(c_mid == c0 && c1 == c0 + 1 && all_in,
               "⑥ 4 个新池取址排队未逐个 commit（%llu → %llu），单次 res_commit 全部生效（%llu，全在集里 %d）",
               (unsigned long long)c0, (unsigned long long)c_mid, (unsigned long long)c1, all_in);
+    }
+    {   // ⑦ 文件后备页应在提交驻留集前经 CPU 路径预读并锁住，避免 GPU 驱动提交时从 APFS 同步路径缺页。
+        char path[] = "/tmp/s2a-file-wire.XXXXXX"; int fd = mkstemp(path); REQUIRE(fd >= 0); unlink(path);
+        size_t page = (size_t)getpagesize(); REQUIRE(!ftruncate(fd, (off_t)page));
+        void *mapped = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); REQUIRE(mapped != MAP_FAILED);
+        memset(mapped, 0x5a, page); REQUIRE(!msync(mapped, page, MS_SYNC));
+        id<MTLBuffer> file_buffer = [g_dev newBufferWithBytesNoCopy:mapped length:page options:MTLResourceStorageModeShared deallocator:nil];
+        REQUIRE(file_buffer != nil); test_guest_file_active = 1;
+        uint64_t wires_before = g_file_wire_total; res_add(file_buffer);
+        pthread_mutex_lock(&g_res_mu); size_t queued_wires = g_file_wire_n; pthread_mutex_unlock(&g_res_mu);
+        res_commit();
+        pthread_mutex_lock(&g_res_mu); size_t pending_wires = g_file_wire_n; pthread_mutex_unlock(&g_res_mu);
+        CHECK(g_file_wire_total == wires_before + 1 && queued_wires == 1 && pending_wires == 0,
+              "⑦ 文件后备共享缓冲在 res_add 时预锁，res_commit 后解锁（累计 %llu，排队 %zu，提交后 %zu）",
+              (unsigned long long)g_file_wire_total, queued_wires, pending_wires);
+        // 负对照：匿名共享缓冲不经过文件页预锁路径
+        id<MTLBuffer> anon_buffer = [g_dev newBufferWithLength:page options:MTLResourceStorageModeShared];
+        REQUIRE(anon_buffer != nil);
+        uint64_t anon_before = g_file_wire_total; res_add(anon_buffer); res_commit();
+        CHECK(g_file_wire_total == anon_before, "⑦b 匿名共享缓冲不触发文件页预锁（%llu → %llu）",
+              (unsigned long long)anon_before, (unsigned long long)g_file_wire_total);
+        res_remove(anon_buffer); res_remove(file_buffer); res_commit(); anon_buffer = nil; file_buffer = nil; munmap(mapped, page); close(fd); test_guest_file_active = 0;
     }
     printf("%s t_nvn_res_commit：%u 项，%u 项不符\n", failures ? "✗" : "✓", checks, failures);
     return failures != 0;

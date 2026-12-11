@@ -11,6 +11,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CAMetalDisplayLink.h>
+#if TARGET_OS_IPHONE
+#import <QuartzCore/CADisplayLink.h>
+#endif
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <sys/sysctl.h>
@@ -205,9 +208,56 @@ static int g_res_dirty;
 typedef struct { void *o; int add; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // 都在 g_res_mu 下
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { void *p; size_t n; } file_wire;
+static file_wire *g_file_wires; static size_t g_file_wire_n, g_file_wire_cap;
+static uint64_t g_file_wire_total, g_file_wire_bytes, g_file_wire_ns;
+static _Atomic uint64_t g_file_wire_refused;
 static void res_q_put(id<MTLAllocation> a, int add) {   // 调用方持 g_res_mu
     if (g_res_qn == g_res_qcap) { size_t c = g_res_qcap ? 2 * g_res_qcap : 256; res_op *q = realloc(g_res_q, c * sizeof *q); if (!q) { MLOG("FATAL residency change queue: out of memory"); abort(); } g_res_q = q; g_res_qcap = c; }
     g_res_q[g_res_qn++] = (res_op){(void *)CFBridgingRetain(a), add};
+}
+// 客体文件页不能让 GPU 驱动在驻留集提交路径里首次调入：避免 APFS sync 与 IOGPU wire 锁序死锁（S2Arm #258）。
+// 先由 CPU 缺页并 mlock，提交完成后再 munlock；只有外部 pager 的共享 buffer 经过这条路，匿名内存与 Metal 自己的 buffer 不变。
+__attribute__((weak)) int s2a_guest_file_active(void) { return 0; }
+static int file_backed_range(const void *p, size_t n) {
+    vm_address_t a = (vm_address_t)p, end = a + n; natural_t depth = 0;
+    while (a < end) {
+        vm_address_t region = a; vm_size_t size = 0; vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &region, &size, &depth,
+                                 (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS || !size || region >= end) return 0;
+        if (info.is_submap) { depth++; continue; }
+        if (info.external_pager) return 1;
+        if (size >= end - region) break;
+        a = region + size; depth = 0;
+    }
+    return 0;
+}
+static file_wire file_wire_prepare(id<MTLBuffer> buffer) {
+    void *contents = buffer.contents; if (!contents) return (file_wire){NULL, 0};
+    size_t page = (size_t)getpagesize(); uintptr_t start = (uintptr_t)contents & ~(uintptr_t)(page - 1);
+    uintptr_t finish = ((uintptr_t)contents + buffer.length + page - 1) & ~(uintptr_t)(page - 1);
+    if (!file_backed_range((void *)start, finish - start)) return (file_wire){NULL, 0};
+    if (mlock((void *)start, finish - start)) {
+        if (!atomic_fetch_add_explicit(&g_file_wire_refused, 1, memory_order_relaxed))
+            MLOG("【红】驻留集文件页预锁失败：共享缓冲 %.1f MB，mlock errno %d；本次提交仍由 GPU 驱动调页", (finish - start) / 1048576.0, errno);
+        return (file_wire){NULL, 0};
+    }
+    return (file_wire){(void *)start, finish - start};
+}
+static void file_wire_queue(file_wire wire) {   // 调用方持 g_res_mu；失败时释放锁页，Metal 仍按原路径提交
+    if (!wire.p) return;
+    if (g_file_wire_n == g_file_wire_cap) {
+        size_t cap = g_file_wire_cap ? g_file_wire_cap * 2 : 64;
+        file_wire *wires = realloc(g_file_wires, cap * sizeof *wires);
+        if (!wires) { munlock(wire.p, wire.n); if (!atomic_fetch_add_explicit(&g_file_wire_refused, 1, memory_order_relaxed)) MLOG("【红】驻留集文件页跟踪分配失败；本次提交仍由 GPU 驱动调页"); return; }
+        g_file_wires = wires; g_file_wire_cap = cap;
+    }
+    g_file_wires[g_file_wire_n++] = wire; g_file_wire_total++; g_file_wire_bytes += wire.n;
+}
+static void file_wire_release(file_wire *wires, size_t count) {
+    for (size_t i = 0; i < count; i++) munlock(wires[i].p, wires[i].n);
+    free(wires);
 }
 static id<MTLSharedEvent> g_ev;
 static uint64_t g_fence;                        // Highest committed fence value (incremented exclusively by the submit thread)
@@ -489,9 +539,29 @@ static void res_add_at(id<MTLResource> r, int line, const char *fn) { uint64_t t
 static void res_add_at_body(id<MTLResource> r, int line, const char *fn) {
     if (!r) return;
     if (objc_getAssociatedObject(r, &g_rh_owner_key)) return;   // 回收堆里的贴图：堆从建起就常驻（rh_heap），到 rh_trim 才出
+    file_wire wire = {NULL, 0}; uint64_t wire_ns = 0;
+    if (s2a_guest_file_active() && [r conformsToProtocol:@protocol(MTLBuffer)] && r.storageMode == MTLStorageModeShared) {
+        pthread_mutex_lock(&g_res_mu);
+        int already = g_res_objects && [g_res_objects containsObject:r];
+        pthread_mutex_unlock(&g_res_mu);
+        if (already) return;
+        uint64_t wt0 = stl_now();
+        wire = file_wire_prepare((id<MTLBuffer>)r);
+        if (wire.p) wire_ns = stl_now() - wt0;
+    }
     pthread_mutex_lock(&g_res_mu);
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
-    if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
+    if ([g_res_objects containsObject:r]) {
+        int in_q = 0;
+        if (wire.p) {
+            for (size_t i = 0; i < g_file_wire_n; i++)
+                if (g_file_wires[i].p == wire.p && g_file_wires[i].n == wire.n) { in_q = 1; break; }
+        }
+        pthread_mutex_unlock(&g_res_mu);
+        if (wire.p && !in_q) munlock(wire.p, wire.n);
+        return;
+    }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
+    if (wire.p) { file_wire_queue(wire); g_file_wire_ns += wire_ns; }
     if (big_tex_on()) big_tex_res(r, line);   // first time into the residency set only
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
     rs_live_bump(line, fn, 1, (int64_t)r.allocatedSize); objc_setAssociatedObject(r, &g_rs_line_key, @(line), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -700,6 +770,8 @@ static void res_commit(void) { @autoreleasepool {
     pthread_mutex_lock(&g_res_commit_mu);
     pthread_mutex_lock(&g_res_mu);
     res_op *q = g_res_q; size_t nq = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0; int dirty = g_res_dirty; g_res_dirty = 0;
+    file_wire *fw = g_file_wires; size_t nfw = g_file_wire_n; g_file_wires = NULL; g_file_wire_n = g_file_wire_cap = 0;
+    uint64_t fw_tot = g_file_wire_total, fw_b = g_file_wire_bytes, fw_ns = g_file_wire_ns;
     pthread_mutex_unlock(&g_res_mu);
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (dirty || nq) { for (size_t i = 0; i < nq; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; } [g_res commit]; }
@@ -712,6 +784,13 @@ static void res_commit(void) { @autoreleasepool {
         for (int k = 0; k < 3; k++) { g_stl_rc_b[k] += g_stl_radd_b[k]; g_stl_radd_b[k] = 0; g_stl_radd_n[k] = 0; } g_stl_rm_n = 0; g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; stl_add(STL_RCOMMIT, t0); }
     pthread_mutex_unlock(&g_res_mu);
     pthread_mutex_unlock(&g_res_commit_mu);
+    if (fw) {
+        file_wire_release(fw, nfw);
+        if (fw_tot <= 8 || !(fw_tot & (fw_tot - 1)))
+            MLOG("驻留集文件页预锁：累计 %llu 次、%.1f MB、%.1f ms（拒绝 %llu）",
+                 (unsigned long long)fw_tot, fw_b / 1048576.0, fw_ns / 1e6,
+                 (unsigned long long)atomic_load_explicit(&g_file_wire_refused, memory_order_relaxed));
+    }
     for (size_t i = 0; i < nq; i++) CFRelease(q[i].o);
     free(q);
 } }
@@ -722,11 +801,13 @@ static void res_drop_all(void) { @autoreleasepool {
     pthread_mutex_lock(&g_res_mu);
     for (size_t i = 0; i < g_res_qn; i++) CFRelease(g_res_q[i].o);   // 还没提交的增删作废
     free(g_res_q); g_res_q = NULL; g_res_qn = g_res_qcap = 0; g_res_dirty = 0;
+    file_wire *fw = g_file_wires; size_t nfw = g_file_wire_n; g_file_wires = NULL; g_file_wire_n = g_file_wire_cap = 0;
     [g_res_objects removeAllObjects];   // 记账与驻留集一致：之后再 res_add 同一个对象照常进
     pthread_mutex_unlock(&g_res_mu);
     uint64_t b = g_res.allocatedSize; NSUInteger n = g_res.allocationCount;
     [g_res removeAllAllocations]; [g_res commit];
     pthread_mutex_unlock(&g_res_commit_mu);
+    if (fw) file_wire_release(fw, nfw);
     MLOG("【红】 GPU 内存用满安全停：驻留集清空，放掉 %lu 个对象、%llu MB", (unsigned long)n, (unsigned long long)(b >> 20));
 } }
 // Since the last call: residency commits (count, time), additions by source line (count, MB; the four largest by bytes) and removals
