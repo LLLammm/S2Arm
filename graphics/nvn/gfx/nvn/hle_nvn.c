@@ -4125,8 +4125,27 @@ static int rt_on(void) {
         LOG("[nvn] %s: the present thread gets no time-constraint policy (QoS only)", e ? "DM_RT=0" : "S2A_ECORE=1 (E-core mode)");
     return v;
 }
+static void rt_drop_to_ecore(const char *who) {
+#if !defined(__ANDROID__) && !defined(__OHOS__)
+    mach_port_t me = pthread_mach_thread_np(pthread_self());
+    thread_standard_policy_data_t sp = {0};
+    kern_return_t kr = thread_policy_set(me, THREAD_STANDARD_POLICY, (thread_policy_t)&sp, THREAD_STANDARD_POLICY_COUNT);
+    thread_extended_info_data_t yi; mach_msg_type_number_t yc = THREAD_EXTENDED_INFO_COUNT;
+    int base = thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&yi, &yc) == KERN_SUCCESS ? yi.pth_priority : 31;
+    thread_precedence_policy_data_t pp = {.importance = base > 20 ? 20 - base : 0};
+    kern_return_t kp = thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pp, THREAD_PRECEDENCE_POLICY_COUNT);
+    LOG("[nvn] %s thread dropped real-time policy for E-core mode (standard %d, precedence %d -> prio ~20)", who, kr, kp);
+#else
+    (void)who;
+#endif
+}
 static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
-    if (!rt_on() || g_rt_off) return;
+    if (!rt_on() || g_rt_off) {
+        if (atomic_load(&g_rt_port) == pthread_mach_thread_np(pthread_self())) {
+            rt_drop_to_ecore("present"); g_rt_comp_ms = 0; atomic_store(&g_rt_port, 0);
+        }
+        return;
+    }
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     if (comp_ns < 1000000ull) comp_ns = 1000000ull; if (comp_ns > period_ns * 9 / 10) comp_ns = period_ns * 9 / 10;
     thread_time_constraint_policy_data_t p = {
@@ -4182,6 +4201,12 @@ static void rt_demote_tick(uint64_t period_ns) {
 #endif
 }
 static void rt_comp_tick(uint64_t period_ns) {
+    if (!rt_on()) {
+        if (atomic_load(&g_rt_port) == pthread_mach_thread_np(pthread_self())) {
+            rt_drop_to_ecore("present"); g_rt_comp_ms = 0; atomic_store(&g_rt_port, 0);
+        }
+        return;
+    }
     rt_demote_tick(period_ns);
     if (rt_comp_fixed_ms() > 0 || !period_ns || !g_rt_comp_ms) return;
     static uint64_t last; static double win[120]; static int n;
@@ -4203,7 +4228,7 @@ static void rt_comp_tick(uint64_t period_ns) {
 //   墙钟 20.3 ms > 16.7，帧率 53。这里给它同样的声明（周期 = 取图线程声明的帧周期，计算量按这条线程每帧 CPU 的口径同 rt_comp_tick：120 帧窗口取
 //   p90 × 1.25 与峰值 × 1.1 的大者，封顶周期的九成；变动超过 15% 才重报）。与取图线程是同一条线程时不另报。
 //   要和功耗一起读：10-30 帧间隔工作组 all 档同样把线程推上性能核，60 帧不变而整机 1.69 → 2.47 W
-static _Thread_local struct { uint64_t frame, c0; double win[120], decl; int n; } t_rts;
+static _Thread_local struct { uint64_t frame, c0; double win[120], decl; int n, rt_active; } t_rts;
 static void rt_work_tick(int who) {
     static _Atomic int last_on = -1;
     const char *e = getenv("DM_RT_SUBMIT");
@@ -4212,7 +4237,13 @@ static void rt_work_tick(int who) {
         if (on) LOG("[nvn] DM_RT_SUBMIT=%d: the time-constraint policy also goes to the %s", on, on == 3 ? "submit and encode threads" : on == 1 ? "submit thread" : "encode thread");
         else if (!e && ecore_env_on()) LOG("[nvn] S2A_ECORE=1: submit and encode threads skip time-constraint policy (E-core mode)");
     }
-    if (!(on & who) || g_rt_period_ms <= 0 || atomic_load(&g_rt_port) == pthread_mach_thread_np(pthread_self())) return;
+    if (!(on & who) || g_rt_period_ms <= 0 || atomic_load(&g_rt_port) == pthread_mach_thread_np(pthread_self())) {
+        if (t_rts.rt_active && !(on & who)) {
+            rt_drop_to_ecore(who == 1 ? "submit" : "encode");
+            t_rts.rt_active = 0; t_rts.decl = 0;
+        }
+        return;
+    }
     uint64_t f = dm_nvn_frame_count(), c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     if (!t_rts.frame) { t_rts.frame = f; t_rts.c0 = c; return; }
     if (f == t_rts.frame) return;
@@ -4228,7 +4259,7 @@ static void rt_work_tick(int who) {
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     thread_time_constraint_policy_data_t g = {0}; mach_msg_type_number_t gc = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t gd = 0;
     int got = thread_policy_get(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&g, &gc, &gd) == KERN_SUCCESS && !gd;
-    if (kr == KERN_SUCCESS) t_rts.decl = eff;
+    if (kr == KERN_SUCCESS) { t_rts.decl = eff; t_rts.rt_active = 1; }
     LOG("[nvn] %s thread time-constraint policy (period %.3f ms, computation %.3f ms; its CPU a frame p90 %.2f / p98 %.2f / peak %.2f ms) %s; kernel now holds computation %.3f / constraint %.3f ms%s",
         who == 1 ? "submit" : "encode", period, comp, v[107], v[117], v[119], kr == KERN_SUCCESS ? "set" : "failed to set", got ? g.computation * (double)tb.numer / tb.denom / 1e6 : 0, got ? g.constraint * (double)tb.numer / tb.denom / 1e6 : 0, got ? "" : " (read back failed)");
 }

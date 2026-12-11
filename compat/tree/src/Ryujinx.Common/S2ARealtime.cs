@@ -18,8 +18,12 @@ namespace Ryujinx.Common
     /// </remarks>
     public static partial class S2ARealtime
     {
+        private const int ThreadStandardPolicy = 1;
+        private const uint ThreadStandardPolicyCount = 0;
         private const int ThreadTimeConstraintPolicy = 2;
         private const uint ThreadTimeConstraintPolicyCount = 4;
+        private const int ThreadPrecedencePolicy = 10;
+        private const uint ThreadPrecedencePolicyCount = 1;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct TimeConstraintPolicy
@@ -47,6 +51,12 @@ namespace Ryujinx.Common
         private static partial int thread_policy_set(uint thread, int flavor, ref TimeConstraintPolicy policy, uint count);
 
         [LibraryImport("libc")]
+        private static partial int thread_policy_set(uint thread, int flavor, IntPtr policy, uint count);
+
+        [LibraryImport("libc")]
+        private static partial int thread_policy_set(uint thread, int flavor, ref int importance, uint count);
+
+        [LibraryImport("libc")]
         private static partial int mach_timebase_info(out MachTimebaseInfo info);
 
         [LibraryImport("libc")]
@@ -58,8 +68,8 @@ namespace Ryujinx.Common
         private const uint QosClassUtility = 0x11;
         private const uint QosClassUserInteractive = 0x21;
 
-        // S2A_AUDIO_SCHED=utility / interactive：不设实时调度，只给该档 QoS（10-25 Spare-host 马车8 直连：utility 每 10 秒断供 25–30 次、渲染丢 285 周期，不可用）
-        private static readonly string Sched = Environment.GetEnvironmentVariable("S2A_AUDIO_SCHED");
+        // S2A_AUDIO_SCHED=utility / interactive：不设实时调度，只给该档 QoS（每次动态读取，支持进程内重启切换能效核模式）
+        private static string GetSched() => Environment.GetEnvironmentVariable("S2A_AUDIO_SCHED");
 
         /// <summary>
         /// Make the calling thread real-time: every <paramref name="periodNs"/> it needs up to <paramref name="computationNs"/> of CPU,
@@ -72,11 +82,22 @@ namespace Ryujinx.Common
                 return -1;
             }
 
-            if (Sched == "utility" || Sched == "interactive")
+            string sched = GetSched();
+            if (sched == "utility" || sched == "interactive")
             {
-                int qrc = pthread_set_qos_class_self_np(Sched == "utility" ? QosClassUtility : QosClassUserInteractive, 0);
+                uint qos = sched == "utility" ? QosClassUtility : QosClassUserInteractive;
+                int qrc = pthread_set_qos_class_self_np(qos, 0);
+                if (qrc != 0)
+                {
+                    // 同一线程若之前设过实时策略，内核会禁止再设 QoS（EPERM）；先退回标准策略再设优先级
+                    uint selfThr = mach_thread_self();
+                    thread_policy_set(selfThr, ThreadStandardPolicy, IntPtr.Zero, ThreadStandardPolicyCount);
+                    int imp = sched == "utility" ? -11 : 16;
+                    qrc = thread_policy_set(selfThr, ThreadPrecedencePolicy, ref imp, ThreadPrecedencePolicyCount);
+                    mach_port_deallocate(task_self_trap(), selfThr);
+                }
 
-                Console.Error.WriteLine($"[S2A 声音] {who}：QoS {Sched}{(qrc == 0 ? "已设" : $"没设上（rc {qrc}）")}（不设实时调度，S2A_AUDIO_SCHED={Sched}）");
+                Console.Error.WriteLine($"[S2A 声音] {who}：QoS {sched}{(qrc == 0 ? "已设" : $"没设上（rc {qrc}）")}（不设实时调度，S2A_AUDIO_SCHED={sched}）");
 
                 return qrc;
             }
