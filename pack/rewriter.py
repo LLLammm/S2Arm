@@ -106,10 +106,17 @@ def c_path():
     stale = ("App 自带 C 改写器与本引擎源码指纹不符（引擎比 App 新），不用旧二进制；"
              if os.environ.get("S2A_REWRITER_BUNDLED") else "")
     source = ROOT / "runtime/rewriter"
+    compiler_args = []
+    if os.name == "nt" and (cc := os.environ.get("S2A_CC")):
+        compiler_args = ["-G", "Ninja", "-DCMAKE_C_COMPILER=" + cc]
+        if cxx := os.environ.get("S2A_CXX"):
+            compiler_args.append("-DCMAKE_CXX_COMPILER=" + cxx)
     digest = hashlib.sha256(source_digest().encode() + b"\0")
     for value in (platform.system(), platform.machine(), *(os.environ.get(k, "") for k in
                    ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS", "CMAKE_TOOLCHAIN_FILE", "MACOSX_DEPLOYMENT_TARGET"))):
         digest.update(value.encode() + b"\0")
+    for arg in compiler_args:
+        digest.update(arg.encode() + b"\0")
     if os.name == "nt": digest.update(b"msvcrt=static\0")   # Windows 静态 C 运行库（下面 cmake 参数）进缓存键：旧的动态运行库那份不复用
     cache = Path(os.environ.get("S2A_REWRITER_CACHE", ROOT / "build/rewriter-cli")).resolve()
     name = "s2a-rewrite.exe" if os.name == "nt" else "s2a-rewrite"
@@ -128,7 +135,7 @@ def c_path():
     # publishes a complete executable, including on filesystems without links.
     with tempfile.TemporaryDirectory(prefix=".build-", dir=cache) as tmp:
         subprocess.run(["cmake", "-S", str(source), "-B", tmp,
-                        "-DS2A_REWRITER_DEPS=" + str(deps), "-DCMAKE_BUILD_TYPE=Release"]
+                        "-DS2A_REWRITER_DEPS=" + str(deps), "-DCMAKE_BUILD_TYPE=Release", *compiler_args]
                        + (["-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW"] if os.name == "nt" else []),   # Windows 静态 C 运行库：玩家机不用另装 VC++ 运行库
                        check=True, stdout=sys.stderr)
         subprocess.run(["cmake", "--build", tmp, "--config", "Release", "--target", "s2a-rewrite", "--parallel", "2"],
