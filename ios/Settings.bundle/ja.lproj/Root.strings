@@ -20,6 +20,7 @@
 "Sets a frame rate cap for the game picture; doesn’t unlock the game’s own frame rate limit. The actual frame rate also depends on the game and the screen’s refresh rate." = "ゲーム画面のフレームレート上限を設定します。ゲーム独自のフレームレート制限は解除されません。実際のフレームレートはゲームのパフォーマンスと画面のリフレッシュレートにも依存します。";
 "Frame Rate Limit" = "フレームレート上限";
 "30 FPS" = "30 FPS";
+"45 FPS" = "45 FPS";
 "60 FPS" = "60 FPS";
 "120 FPS" = "120 FPS";
 "Unlimited" = "無制限";

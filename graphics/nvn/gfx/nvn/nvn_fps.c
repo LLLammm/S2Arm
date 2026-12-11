@@ -42,7 +42,8 @@ void nvn_fps_session_reset(void) {
 // 弱链接[nvntest]：s2a_fps_raised（runtime/src/fps.c 提供；宿主 / iOS 照常链上，NVN 单测不链原生层，按这行放行未定义）
 int s2a_fps_raised(void) __attribute__((weak));
 int nvn_fps_limit_set(void) { pthread_once(&g_once, fps_init); return atomic_load_explicit(&g_limit, memory_order_relaxed); }
-int nvn_fps_limit(void) { int v = nvn_fps_limit_set(); return v && s2a_fps_raised && !s2a_fps_raised() ? 0 : v; }
+// 玩家在设置页显式选了帧率上限（30 / 45 / 60 等）就应直接生效，不再因 !s2a_fps_raised() 默默吞掉导致「改 30/45 仍跑 60」与「补帧不触发」
+int nvn_fps_limit(void) { return nvn_fps_limit_set(); }
 // 有原生节拍（period > 0：游戏交换间隔 / 刷新率给得出周期）才谈「不压游戏原生出图率」；没有原生节拍（DM_PRESENT_HZ=0、GL 交换间隔 0）游戏出图不受约束，
 //   上限照常生效（11-25：4eaa26da6 把这格也放开了，无节拍时游戏空转到每帧 0.009 ms，graphics/nvn/tests/t_fps_limit.sh hz0 格）
 static int limit_for(int has_beat) { return has_beat ? nvn_fps_limit() : nvn_fps_limit_set(); }

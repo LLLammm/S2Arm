@@ -106,9 +106,9 @@
             <key>DefaultValue</key>
             <string>0</string>
             <key>Titles</key>
-            <array><string>30 FPS</string><string>60 FPS</string><string>120 FPS</string><string>Unlimited</string></array>
+            <array><string>30 FPS</string><string>45 FPS</string><string>60 FPS</string><string>120 FPS</string><string>Unlimited</string></array>
             <key>Values</key>
-            <array><string>30</string><string>60</string><string>120</string><string>0</string></array>
+            <array><string>30</string><string>45</string><string>60</string><string>120</string><string>0</string></array>
         </dict>
         <dict>
             <key>Type</key>

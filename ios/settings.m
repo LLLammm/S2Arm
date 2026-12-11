@@ -331,7 +331,7 @@ NSArray<NSDictionary *> *s2a_ios_graphics_options(void) {
         @{@"key": @"S2AScalingFilter", @"title": S2AL(@"gfx.filter"), @"initial": @"Bilinear",
           @"values": @[@"Bilinear", @"Nearest", @"MetalFX", @"Fsr"], @"labels": @[S2AL(@"gfx.filter.bilinear"), S2AL(@"gfx.filter.nearest"), S2AL(@"gfx.filter.metalfx"), S2AL(@"gfx.filter.fsr")]},   // Fsr：AMD FSR 1，只直连上屏认，通用模式按双线性
         @{@"key": @"S2AFrameRateLimit", @"title": S2AL(@"gfx.fpsLimit"), @"initial": @"0",
-          @"values": @[@"30", @"60", @"120", @"0"], @"labels": @[@"30", @"60", @"120", S2AL(@"gfx.fpsLimit.none")]}
+          @"values": @[@"30", @"45", @"60", @"120", @"0"], @"labels": @[@"30", @"45", @"60", @"120", S2AL(@"gfx.fpsLimit.none")]}
     ];
 }
 

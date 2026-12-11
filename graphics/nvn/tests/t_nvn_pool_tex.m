@@ -388,7 +388,12 @@ int main(void) { @autoreleasepool {
     //    负对照：去掉 GPU 写判断 → 151 被放、红；去掉池表判断 → 池表那张被放、红；去掉闲置判断 → 152 被放、红
     if (cs) {
         texture(150, 4, 4, 0); texture(151, 4, 4, 0); texture(152, 4, 4, 0);
-        os_unfair_lock_lock(&g_rmu); REQUIRE(tex_by_id(150)); REQUIRE(tex_by_id(151)); REQUIRE(tex_by_id(152)); os_unfair_lock_unlock(&g_rmu);
+        // 154 与 155 共用同一段存储（g_alias 共享同一底层 Metal 贴图）：154 闲置但 155 仍在用，回收不得虚放 154
+        texture(154, 4, 4, 0);
+        texs[155] = texs[154]; texs[155].serial = nvn_new_serial();
+        nvn_be_tex_init(&texs[155]); nvn_be_reg_tex(155, &texs[155], NULL);
+        os_unfair_lock_lock(&g_rmu); REQUIRE(tex_by_id(150)); REQUIRE(tex_by_id(151)); REQUIRE(tex_by_id(152)); REQUIRE(tex_by_id(154)); REQUIRE(tex_by_id(155)); os_unfair_lock_unlock(&g_rmu);
+        REQUIRE(tex_get(texs[154].serial) == tex_get(texs[155].serial));
         gpw_mark(&texs[151], 0, 0, 1, 0, 0, 4, 4);
         texture(153, 4, 4, 0); int pin = 153;   // 只经池表读过、存储没被 GPU 写过：池表登记是唯一挡住它的条件
         read4(cs, 153u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); read4(cs, 153u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
@@ -398,13 +403,13 @@ int main(void) { @autoreleasepool {
         g_tex_idle_subs = 2;
         os_unfair_lock_lock(&g_rmu);
         for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) g_treg[i].used = g_fence + 1;   // everything else counts as just used
-        g_treg[150].used = g_treg[151].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1;
+        g_treg[150].used = g_treg[151].used = g_treg[154].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1;
         os_unfair_lock_unlock(&g_rmu);
         uint64_t n0 = g_reclaim_n; g_reclaim_next = 0; empty_sub();
         int quiet = (int)(g_reclaim_n - n0);   // 余量未知（Mac、没设假余量）：不放
-        os_unfair_lock_lock(&g_rmu); g_treg[150].used = g_treg[151].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1; os_unfair_lock_unlock(&g_rmu);   // 上一次提交里池表重走会把登记着的贴图记成刚用过
+        os_unfair_lock_lock(&g_rmu); g_treg[150].used = g_treg[151].used = g_treg[154].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1; os_unfair_lock_unlock(&g_rmu);   // 上一次提交里池表重走会把登记着的贴图记成刚用过
         atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); g_reclaim_next = 0; empty_sub();
-        int gone150 = !made(150), kept = made(151) && made(152) && made(pin); uint64_t dn = g_reclaim_n - n0;
+        int gone150 = !made(150), kept = made(151) && made(152) && made(pin) && made(154) && made(155); uint64_t dn = g_reclaim_n - n0;
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
         VERIFY(quiet == 0 && gone150 && kept && dn == 1 && near(out4[0], 150.5f) && made(150),

@@ -20,6 +20,7 @@
 "Sets a frame rate cap for the game picture; doesn’t unlock the game’s own frame rate limit. The actual frame rate also depends on the game and the screen’s refresh rate." = "Establece un límite de velocidad de fotogramas para la imagen del juego; no desbloquea el límite de velocidad de fotogramas del propio juego. La velocidad de fotogramas real también depende del juego y de la tasa de refresco de la pantalla.";
 "Frame Rate Limit" = "Límite de velocidad de fotogramas";
 "30 FPS" = "30 FPS";
+"45 FPS" = "45 FPS";
 "60 FPS" = "60 FPS";
 "120 FPS" = "120 FPS";
 "Unlimited" = "Sin límite";

@@ -28,7 +28,8 @@ API_AVAILABLE(macos(26.0), ios(26.0))
     uint64_t last_seq, last_pair_seq, jobs;
     uint64_t made, shown_mid, declined, last_in_ns, made_win0;   // declined：按规则不补的帧（60 帧档 / 跑不满），原图直接上屏
     int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema;   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
-    uint64_t unpaired, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;   // cuts / cut_seq：判成切镜头的次数 / 最近一次的帧号（完成回调里写；下一次插值据此重置历史）   // unpaired：上一帧没进输入图 / 没取到画布，这一帧只当下一帧的前一帧；gpu_*：插值那一槽（缩拷 + 运动矢量 + MetalFX + 画进画布）的 GPU 时间，完成回调里在 g_pq_mu 下累计（每 300 帧一行）
+    uint64_t unpaired, skipped_gpu, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;
+    dm_fi_pace_t pace;
 }
 @end
 @implementation NvPresentFI
@@ -55,7 +56,36 @@ __attribute__((visibility("default"))) void s2a_fi_set_live(int on) { atomic_sto
 // 显示链跟着「这一帧补不补」走（审计 P1-188）：补 → 0（补帧任务自己取画布）；玩家局中关补帧 / 社区帧率补丁接手 → 回到不补帧时的出图方式（g_link_base），
 //   原出图路径照旧有显示链。补丁要的 120 Hz 链（2）归补丁管（runtime/src/cpatch.c fps_link），这里不动。切换由 link_sync 每帧对齐，
 //   显示链挂图层前等经典出图与在途补帧都交完（g_link_owns_layer，#ee56e7）
+//   iOS ProMotion 120 Hz 屏补 45→90 帧时（period < 28 ms），CAMetalDisplayLink 关闭后系统会把合成器降回 60 Hz，
+//   用一条不碰画布的轻量 CADisplayLink 维持 80–120 Hz 刷新率提示，防止 45 帧补帧被硬锁 60 Hz
+#if TARGET_OS_IPHONE
+@interface DmFiRateHint : NSObject
+@end
+@implementation DmFiRateHint
+- (void)tick:(CADisplayLink *)link { (void)link; }
+@end
+static void fi_rate_hint(int active_120) {
+    static _Atomic int want = -1;
+    int prev = atomic_exchange(&want, active_120 ? 1 : 0);
+    if (prev == (active_120 ? 1 : 0)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static CADisplayLink *dl;
+        static DmFiRateHint *target;
+        if (!dl) {
+            target = [DmFiRateHint new];
+            dl = [CADisplayLink displayLinkWithTarget:target selector:@selector(tick:)];
+            dl.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+            dl.paused = YES;
+            [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+        dl.paused = atomic_load(&want) == 0;
+    });
+}
+#else
+static void fi_rate_hint(int active_120) { (void)active_120; }
+#endif
 static void fi_link_follow(int fi) {
+    if (!fi) fi_rate_hint(0);
     if (g_dm_present_link == 2) return;
     int want = fi ? 0 : g_link_base;
     if (g_dm_present_link != want) { MLOG("present frame interpolation: display link %s", want ? "back on (not interpolating)" : "off (interpolating)"); g_dm_present_link = want; }
@@ -392,15 +422,18 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
     pthread_mutex_lock(&g_pq_mu); int mine = fi_may_take_drawable(); pthread_mutex_unlock(&g_pq_mu);
     if (!mine) { static _Atomic int said; if (!atomic_fetch_add(&said, 1)) MLOG("present frame interpolation: the display link owns the layer; this frame takes no drawable (frame %llu dropped, no two presenters)", (unsigned long long)seq);
                  f->last_seq = UINT64_MAX; fi_ticket_done(ticket); fi_inflight_add(-1); return; }
+    int tier_ok = dm_fi_tier(period);
+    int act = (!good || f->over_budget) ? DM_FI_ACT_SKIP : (seq == 0 ? (tier_ok ? DM_FI_ACT_CAPTURE : DM_FI_ACT_SKIP) : dm_fi_pace_step(&f->pace, tier_ok, allow));
     int cont = good && seq > 0 && f->last_seq == seq - 1;   // 上一帧也写进了输入图（k ^ 1）
-    int pair = cont && allow;
-    // 30 帧档里按规则不补的帧（来晚了）照样编码插值、不上屏：MetalFX 的历史要逐对连续。断一对时下一对只能重置历史，重置后输出的就是这一帧原图（白算一次、屏上重复一帧）；
-    //   接着上一对的旧历史不重置又会偏向前一帧（t_fi_link ⑤ 第 3 遍：竖条中心 435、前一帧原位全亮）。这一帧原先省下的插值挪到这里，下一对照常补；60 帧档不补也不编码
-    int prime = cont && !allow && dm_fi_tier(period) && !f->over_budget;   // 超 GPU 预算不补的帧不白编：省下的正是这一份（恢复后第一对重置历史、屏上重复一帧）
+    int pair = cont && act == DM_FI_ACT_INTERP;
+    // 孤立单帧来晚（consec_declined == 1）仍编码插值保持历史连续（对齐 t_fi_link ⑤ 第 3 遍）；连续 >=2 帧跑不满或超 GPU 预算则跳过整段槽 1 省下 5 ms GPU 与发热，
+    // 恢复需连续 3 帧达标（CAPTURE → 静默 PRIME → INTERP），避免 120 Hz ProMotion 屏逐帧开关补帧导致频闪
+    int prime = cont && act == DM_FI_ACT_PRIME;
     if (seq > 0 && !allow) f->declined++;
     else if (seq > 0 && good && !pair) f->unpaired++;
+    if (good && tier_ok && act == DM_FI_ACT_SKIP) f->skipped_gpu++;
     int mid_shown = 0;
-    if (good) {
+    if (good && act != DM_FI_ACT_SKIP) {
         id<CAMetalDrawable> dm = pair ? [layer nextDrawable] : nil;
         int use_fx = ((pair && dm) || prime) && !dup && !novt;
         id<MTLTexture> mid = novt ? f->in_tex[k ^ 1] : f->mid_tex;
@@ -445,23 +478,28 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
         } else f->last_seq = UINT64_MAX;   // 输入图没写成：下一帧不跟它配对
     } else f->last_seq = UINT64_MAX;
     // 真帧（游戏原图直接画进画布）：有补出的帧就隔半个游戏周期再上
+    // 120 Hz 屏补 45→90 帧（period ~22.2 ms，half ~11.1 ms）时，presentAfterMinimumDuration 传 11.1 ms 会超出一拍 8.33 ms 而被合成器强制推到 2 拍 16.67 ms，
+    // 导致每两帧必丢一帧、硬锁 60 Hz；压到 7.5 ms（< 8.33 ms）让真帧能在下一拍（8.33 ms）准时上屏、跑满 80–90 Hz
     double half = period > 0 ? period / 2 : 1.0 / 60;
+    int scr = nvn_be_display_hz();
+    fi_rate_hint(scr >= 120 && period > 0 && period < 0.028);
+    double min_dur = (scr >= 120 && half > 0.0085 && half < 0.014) ? 0.0075 : half;
     id<CAMetalDrawable> dr = [layer nextDrawable];
     if (dr && fi_commit(f, 2, dr, ^int(id cb) {
             if (g_present_fsr && !dup) { int fr = present_fsr_encode(cb, src, dr.texture, crop, FSR_SLOT_FI_REAL, flip, YES, 0, f->uv[3], f->tab[3], f); if (fr >= 0) return fr; }   // FSR 1，真帧
             return present_blit_m4(cb, src, dr.texture, crop, f->uv[3], f->tab[3], flip, 1); }, ^(int ok2, double gms) { (void)ok2; (void)gms; fi_ticket_done(ticket); })) {
 #if !TARGET_OS_SIMULATOR
         present_note(dr, ticket); fi_count_on(dr, &g_fi_on_real);
-        if (mid_shown) [dr presentAfterMinimumDuration:half]; else [dr present];
+        if (mid_shown) [dr presentAfterMinimumDuration:min_dur]; else [dr present];
 #else
         [dr present];
 #endif
     } else fi_ticket_done(ticket);
     if (++f->jobs % 300 == 0) {
         pthread_mutex_lock(&g_pq_mu); uint64_t gn = f->gpu_n, cuts = f->cuts; double gsum = f->gpu_sum, gmax = f->gpu_max; f->gpu_n = 0; f->gpu_sum = f->gpu_max = 0; pthread_mutex_unlock(&g_pq_mu);
-        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
+        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches; GPU skipped %llu), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
              "GPU per interpolation (copy + motion + MetalFX + present, on the present queue) mean %.2f ms, max %.2f ms over %llu; on screen (system reported) interpolated %llu, game frames %llu",
-             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
+             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, (unsigned long long)f->skipped_gpu, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
              gn ? gsum / (double)gn : 0, gmax, (unsigned long long)gn, (unsigned long long)atomic_load(&g_fi_on_mid), (unsigned long long)atomic_load(&g_fi_on_real));
     }
     fi_inflight_add(-1);   // 两张画布都交完（或没取到）：显示链可以挂了
