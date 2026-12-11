@@ -192,7 +192,18 @@ VC_RUNTIME = {   # metal.exe 及其同目录 DLL 的 PE 导入表里，系统不
 
 def vc_runtime(rt, versions):
     """微软可再发行的 VC++ 运行库：玩家机器没装时 metal.exe 也能跑（Windows 上由 winproc.prepare_child_environment 放进 PATH）。"""
-    found = sorted(Path(r"C:/").glob(f"Program Files*/Microsoft Visual Studio/*/*/VC/Redist/MSVC/{VC_RUNTIME_VERSION}/x64/Microsoft.VC143.CRT"))
+    given = os.environ.get("S2A_RT_VCRT")
+    if given:
+        src_dir = Path(given)
+        if not src_dir.is_dir(): raise SystemExit(f"【红】S2A_RT_VCRT 目录不存在：{given}")
+        target = rt / "vcrt"; target.mkdir()
+        for name in VC_RUNTIME:
+            p = src_dir / name
+            if not p.is_file(): raise SystemExit(f"【红】S2A_RT_VCRT 缺少 {name}：{p}")
+            (target / name).write_bytes(p.read_bytes())
+        versions["vcRuntime"] = src_dir.parent.parent.name if src_dir.name.startswith("Microsoft.VC") else "local"
+        return
+    found = sorted(Path(r"C:/").glob(f"Program Files*/Microsoft Visual Studio/*/*/VC/Redist/MSVC/{VC_RUNTIME_VERSION}/x64/Microsoft.VC14*.CRT"))
     if not found: raise SystemExit(f"【红】出包机缺 VC 运行库 {VC_RUNTIME_VERSION}（Visual Studio 的 Redist 目录）")
     target = rt / "vcrt"; target.mkdir()
     for name, want in VC_RUNTIME.items():

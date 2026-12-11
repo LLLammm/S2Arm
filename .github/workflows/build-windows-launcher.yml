@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+name: build-windows-launcher
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'perf/**'
+      - 'ci/**'
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: compat/tree/global.json
+      - run: dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -o publish/win-x64
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: S2Arm-launcher-win-x64
+          path: publish/win-x64/
+          if-no-files-found: error

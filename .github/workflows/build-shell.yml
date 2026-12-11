@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# 在 GitHub 托管 macOS runner 上出「与游戏无关的 iOS 壳」（S2Arm.app → 未签名 .ipa）。
+# 用法：把本文件放到仓库的 .github/workflows/build-shell.yml，然后在 Actions 页手动 Run workflow。
+#   产物：S2Arm-unsigned.ipa（ad-hoc 签名，没给你的设备签过）→ 下载后用 Sideloadly / Impactor
+#   以你自己的 Apple ID 重签再装（和启动器「导出自签包」同一条路）。
+# 这条不碰游戏文件、不碰 prod.keys，整条流程只用仓库里的源码。
+name: build-shell
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: read
+concurrency:
+  group: build-shell-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  shell:
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          global-json-file: compat/tree/global.json
+
+      - name: 工具链（bash 5 / GNU make / Xcode / Metal 组件）
+        run: |
+          set -x
+          brew install bash make meson ninja
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          # 后写的排在前面：python3 仍是 setup-python 那份，否则 brew 的 python 会触发 PEP 668 externally-managed
+          echo "$pythonLocation/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          # gal_helpers 的 .metallib 要 Metal 编译器；组件没装也能先编 C，失败了看下面哪一步红
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Python 依赖（改写器 + 字体）
+        run: |
+          python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
+
+      - name: 出壳（make ios → gal_helpers → ship_ext shell）
+        id: build_shell
+        run: |
+          set -o pipefail
+          bash pack/shell_build.sh "$RUNNER_TEMP/shell" 2>&1 | tee "$RUNNER_TEMP/shell-build.log"
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        if: failure() && steps.build_shell.outcome == 'failure'
+        with:
+          name: ios-shell-build-log
+          path: |
+            ${{ runner.temp }}/shell-build.log
+            ~/.s2arm/run/s2arm/cache/nxaot/ios-arm64-*.tmp/publish.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/configure.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/make.log
+            ~/.s2arm/run/s2arm/cache/dav1d/ios-arm64-*.tmp/obj/meson-logs/meson-log.txt
+          if-no-files-found: error
+
+      - name: 打包成未签名 ipa
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/shell/root" "$RUNNER_TEMP/Payload/S2Arm.app"
+          cd "$RUNNER_TEMP"
+          zip -qry S2Arm-unsigned.ipa Payload
+          ls -lh S2Arm-unsigned.ipa
+          echo "### 壳清单" >> "$GITHUB_STEP_SUMMARY"
+          head -c 400 "$RUNNER_TEMP/shell/manifest.json" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: S2Arm-unsigned-ipa
+          path: ${{ runner.temp }}/S2Arm-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Build Windows bundle inputs
+        run: |
+          bash services/systemdata/make_tzdata.sh --prepare-sources
+          bash services/systemdata/make_tzdata.sh --bundle-to "$RUNNER_TEMP/tzdata"
+          python3 pack/fonts/make_open_fonts.py "$RUNNER_TEMP/fonts"
+          tar -czf "$RUNNER_TEMP/windows-inputs.tar.gz" -C "$RUNNER_TEMP" shell tzdata fonts
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: windows-bundle-inputs
+          path: ${{ runner.temp }}/windows-inputs.tar.gz
+          if-no-files-found: error
+
+  windows-direct-install:
+    needs: shell
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: compat/tree/global.json
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: windows-bundle-inputs
+          path: ci-inputs
+      - name: Validate Visual Studio C++ toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          if (-not $vs) { throw 'Visual Studio with LLVM Clang is required' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH','VCToolsInstallDir','WindowsSdkDir') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if (-not $value) { throw "Visual Studio environment did not set $name" }
+            "$name=$value" >> $env:GITHUB_ENV
+          }
+          $llvm = "$vs\VC\Tools\Llvm\x64\bin"
+          "S2A_CC=$llvm\clang.exe" >> $env:GITHUB_ENV
+          "S2A_CXX=$llvm\clang++.exe" >> $env:GITHUB_ENV
+          $llvm >> $env:GITHUB_PATH
+          (Split-Path (Get-Command link.exe).Source) >> $env:GITHUB_PATH
+          & "$llvm\clang++.exe" --version
+      - name: Compile dsx preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force build/windows/prepare-logs | Out-Null
+          python -X utf8 graphics/dsx/dsx_win.py build/windows/dsx-preflight/dsx.dll 2>&1 | Tee-Object build/windows/prepare-logs/dsx-preflight.log
+      - name: Assemble complete Windows package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          tar -xzf ci-inputs/windows-inputs.tar.gz -C ci-inputs
+          New-Item -ItemType Directory -Force build/zstd-v1.5.7 | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' -OutFile 'build/zstd-v1.5.7.zip'
+          Expand-Archive -Path 'build/zstd-v1.5.7.zip' -DestinationPath 'build/zstd-v1.5.7' -Force
+          $zstdExe = Get-ChildItem 'build/zstd-v1.5.7' -Recurse -Filter 'zstd.exe' | Select-Object -First 1
+          if (-not $zstdExe) { throw 'zstd.exe not found after extracting zstd-v1.5.7-win64.zip' }
+          $env:S2A_RT_ZSTD = $zstdExe.DirectoryName
+          $vcrt = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT' -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'msvcp140.dll') } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $vcrt) { throw 'Visual Studio x64 Microsoft.VC14*.CRT redistributable not found' }
+          $env:S2A_RT_VCRT = $vcrt.FullName
+          python -X utf8 runtime/rewriter/prepare_deps.py build/rewriter-deps
+          $env:S2A_REWRITER_DEPS = (Resolve-Path build/rewriter-deps).Path
+          python -X utf8 launchers/windows/bundle_win.py publish/direct-install --shell ci-inputs/shell --tzdata ci-inputs/tzdata --fonts ci-inputs/fonts --version "0.0.0-ci.$env:GITHUB_RUN_NUMBER"
+          dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -o publish/direct-install
+          foreach ($path in 'S2Arm.exe','Engine/engine.json','Shell/manifest.json','Runtime/python/python.exe','ThirdParty/Impactor') {
+            if (-not (Test-Path -LiteralPath "publish/direct-install/$path")) { throw "Missing $path" }
+          }
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        if: failure()
+        with:
+          name: windows-direct-install-build-logs
+          path: build/windows/prepare-logs/
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: S2Arm-win-x64-direct-install
+          path: publish/direct-install/
+          if-no-files-found: error
