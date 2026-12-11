@@ -13513,7 +13513,7 @@ static void pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs) {   // C
 //   stuck rather than slow (Splatoon 3's 45 s wait, 10-26): the draw is skipped after all, with a red line, and the pipeline is marked late like one past its limit, so the run
 //   goes on and the watchdog does not give up on direct mode; the picture may then be wrong until the pipeline arrives
 static int g_pso_unsafe_ms = -1;   // cache of DM_NVN_PSO_UNSAFE_WAIT_MS (−1 = not read; unit tests set it back to −1 after changing it)
-static int pso_unsafe_wait_ms(void) { if (g_pso_unsafe_ms < 0) { const char *e = getenv("DM_NVN_PSO_UNSAFE_WAIT_MS"); g_pso_unsafe_ms = e && *e ? atoi(e) : 10000; if (g_pso_unsafe_ms < 0) g_pso_unsafe_ms = 0; } return g_pso_unsafe_ms; }
+static int pso_unsafe_wait_ms(void) { if (g_pso_unsafe_ms < 0) { const char *e = getenv("DM_NVN_PSO_UNSAFE_WAIT_MS"); g_pso_unsafe_ms = e && *e ? atoi(e) : 800; if (g_pso_unsafe_ms < 0) g_pso_unsafe_ms = 0; } return g_pso_unsafe_ms; }
 static int pso_wait_ms(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PSO_WAIT_MS"); v = e && *e ? atoi(e) : 2000; if (v < 0) v = 0; } return v; }
 static uint64_t g_pp_timeouts;
 // The frame's budget for those waits (DM_NVN_PSO_FRAME_MS, default 100; 0 = none): one limit per pipeline was not enough. Splatoon 3's second device run (10-26 21:24, package
@@ -14792,7 +14792,17 @@ static void cloud_od_bump(const char *vk, const char *fk) {
     if (n <= 0) return;
     uint64_t total = atomic_fetch_add(&g_cd_built, (uint64_t)n) + (uint64_t)n, before = total - (uint64_t)n;
     if (!before || (before ^ total) > before) MLOG("pipeline prewarm: cloud seed on demand: %llu lines handed to the background so far (the game registered their shader pairs)", (unsigned long long)total);
-    for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; warm_yield(); if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+    int base_kicked = 0;
+    for (long k = 0; k < n; k++) {
+        WarmTask *t = ts[(NSUInteger)rows[k]];
+        if (!base_kicked && t->kind == 1) {
+            base_kicked = 1;
+            if (@available(macOS 26.0, iOS 26.0, *)) if (hybrid_on()) {
+                dispatch_async(hybrid_q(), ^{ @autoreleasepool { warm_yield(); if (!dm_gfx_session_stopping()) warm_task_base(t); } });
+            }
+        }
+        FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; warm_yield(); if (!dm_gfx_session_stopping()) warm_task(t); } });
+    }
 }
 // ios/cloud_seed.m：云端种子写好时调（多款容器别的款不算）。开局前到的 warm_start 自己读；起局后才到的在这里读成按需表
 __attribute__((visibility("default"))) void s2a_warm_cloud_arrived(const char *path) {

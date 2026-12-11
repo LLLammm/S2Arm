@@ -933,7 +933,7 @@ static void flip_update(void) {
 #ifdef __IPHONE_OS_VERSION_MIN_REQUIRED
     if (!av) av = os_proc_available_memory();
 #endif
-    uint64_t lo = env_mb("S2A_GUEST_CARVE_FLIP_MB", 1536), hi = lo + env_mb("S2A_GUEST_CARVE_FLIP_GAP_MB", 512);
+    uint64_t lo = env_mb("S2A_GUEST_CARVE_FLIP_MB", 2048), hi = lo + env_mb("S2A_GUEST_CARVE_FLIP_GAP_MB", 512);
     int was = atomic_load(&g_flip_on), now = s2a_guest_flip_latch(was, av, lo, hi);
     if (now != was) { atomic_store(&g_flip_on, now); LOG("客体内存文件后备：余量 %llu MB %s %llu MB，挖区里之后新放开的块%s（本局已改走文件 %llu 块）", (unsigned long long)(av >> 20), now ? "跌破" : "回到", (unsigned long long)((now ? lo : hi) >> 20), now ? "改走文件" : "恢复按匿名", (unsigned long long)g_flip_n); }
 }
