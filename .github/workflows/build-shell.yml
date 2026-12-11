@@ -152,7 +152,7 @@ jobs:
           $env:S2A_RT_VCRT = $vcrt.FullName
           python -X utf8 runtime/rewriter/prepare_deps.py build/rewriter-deps
           $env:S2A_REWRITER_DEPS = (Resolve-Path build/rewriter-deps).Path
-          python -X utf8 launchers/windows/bundle_win.py publish/direct-install --shell ci-inputs/shell --tzdata ci-inputs/tzdata --fonts ci-inputs/fonts --version "0.0.0-ci.$env:GITHUB_RUN_NUMBER"
+          python -X utf8 launchers/windows/bundle_win.py publish/direct-install --shell ci-inputs/shell --tzdata ci-inputs/tzdata --fonts ci-inputs/fonts
           dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -o publish/direct-install
           foreach ($path in 'S2Arm.exe','Engine/engine.json','Shell/manifest.json','Runtime/python/python.exe','ThirdParty/Impactor') {
             if (-not (Test-Path -LiteralPath "publish/direct-install/$path")) { throw "Missing $path" }
