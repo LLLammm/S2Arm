@@ -607,7 +607,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
             } identifier:@"settings.fpsPick"];
         }
         if (kind == 13) {   // 能效核模式（S2AEcoreMode）三态：关 / 小核 / 小核＋关键路径（12-12 host (1).log：=1 档提交线程被压到能效核，
-            //   提交墙钟 15–41 ms、游戏 19.5–30 帧、补帧跳过 27%——「关键路径」档把主线程与提交线程留在性能核，其余照落能效核；重开游戏生效）
+            //   提交墙钟 15–41 ms、游戏 19.5–30 帧、补帧跳过 27%——「关键路径」档把主线程、提交线程与提交时同步等的编码 / 拷贝 / 反馈线程留在性能核，其余照落能效核；重开游戏生效）
             NSArray<NSString *> *values = @[@"0", @"1", @"critical"];
             NSString *cur = s2a_ios_ecore_mode();   // 旧布尔 YES 按「小核」读（s2a_ios_ecore_mode_in），不 implicit 升 critical
             NSInteger sel = cur ? (NSInteger)[values indexOfObject:cur] : 0;

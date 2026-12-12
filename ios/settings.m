@@ -479,7 +479,7 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
     } else fprintf(stderr, "[S2A 画面设置] S2A_DOCKED 没选过：不写，按逐款缺省 / 缺省掌机\n");
     // 能效核模式（小核运行）三态，按款存 S2AEcoreMode（s2a_ios_ecore_mode_in 读，旧布尔 YES 按「小核」）：
     //   "1" = 全部游戏线程落能效核（S2A_ECORE=1 + 音频 utility，跳过实时声明）；
-    //   "critical" = 关键路径豁免（S2A_ECORE=critical：游戏主线程与提交线程留性能核 USER_INTERACTIVE，其余照 =1 落能效核；
+    //   "critical" = 关键路径豁免（S2A_ECORE=critical：游戏主线程、提交线程与提交时同步等的编码 / 影子拷贝 / 完成反馈线程留性能核 USER_INTERACTIVE，其余照 =1 落能效核；
     //   实时声明保留、音频落电源档缺省——runtime/include/s2a_qos.h、runtime/src/gfxmode.c）；关 / 没选过 = 不导出。
     //   启动环境显式值优先；下次启动生效（进程内重启走 s2a_ios_reapply_graphics_settings 撤销重落）。
     const char *ecore = getenv("S2A_ECORE");
