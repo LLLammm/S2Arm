@@ -3,6 +3,8 @@
 "Docked mode is how the Switch runs in its dock; when off, Handheld mode is used. The actual resolution and quality are up to the game; this is set separately from the compatible / high-performance run mode. Takes effect on next launch." = "主机模式对应 Switch 连接底座时的模式，关闭时使用掌机模式。实际分辨率和画质由游戏决定；与兼容 / 高性能运行模式分别设置。下次启动生效。";
 "Docked Mode" = "主机模式";
 "Efficiency Cores Only" = "能效核模式（小核运行）";
+"Efficiency Cores" = "小核模式";
+"Efficiency Cores + Critical Path" = "小核＋关键路径";
 "Graphics (Restart the Game to Apply)" = "画面（改完要重开游戏）";
 "Scales relative to the game’s current render size and keeps widescreen. A lower scale reduces graphics load; a higher scale improves sharpness but uses more power and memory. Some textures are still processed at the game’s original size." = "相对于游戏当前渲染尺寸缩放，保留现有宽屏。降低倍率可减轻图形负载；提高倍率可改善清晰度，也会增加耗电和内存占用。部分纹理仍按游戏原始尺寸处理。";
 "Render Resolution Scale" = "渲染分辨率倍率";

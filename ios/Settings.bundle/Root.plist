@@ -30,13 +30,25 @@
         </dict>
         <dict>
             <key>Type</key>
-            <string>PSToggleSwitchSpecifier</string>
+            <string>PSMultiValueSpecifier</string>
             <key>Title</key>
             <string>Efficiency Cores Only</string>
             <key>Key</key>
             <string>S2AEcoreMode</string>
             <key>DefaultValue</key>
-            <false/>
+            <string>0</string>
+            <key>Titles</key>
+            <array>
+                <string>Off</string>
+                <string>Efficiency Cores</string>
+                <string>Efficiency Cores + Critical Path</string>
+            </array>
+            <key>Values</key>
+            <array>
+                <string>0</string>
+                <string>1</string>
+                <string>critical</string>
+            </array>
         </dict>
         <dict>
             <key>Type</key>

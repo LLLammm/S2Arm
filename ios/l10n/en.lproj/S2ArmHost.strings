@@ -432,8 +432,7 @@
 "gfx.filter.nearest" = "For 2D games";
 "gfx.fpsLimit" = "Frame rate limit";
 "gfx.fpsLimit.none" = "Unlimited";
-"gfx.fpsLimit.native.note" = "This game is not using a 60 FPS patch, so it runs at its own frame rate: the 30 limit has no effect this session (capping it would slow the game down).";
-"gfx.fpsLimit.note" = "Only limits frame rates raised by a 60 FPS patch; a game's own frame rate is never capped (capping it to 30 would slow the game down).";
+
 "gfx.resolution" = "Render resolution";
 "gfx.brightness" = "Brightness";
 "gfx.brightness.system" = "Follow system";
@@ -561,7 +560,10 @@
 "settings.toggle.diagRun" = "Diagnostic run (next session)";
 "settings.diagRun.note" = "Turn on, close the app from the app switcher and start this game again. Stay where the problem shows for at least 3 minutes, then export diagnostics. Applies to the next session only; that session runs slower.";
 "settings.docked.note" = "Sharper picture, but uses more power and runs hotter; not recommended on a phone";
-"settings.ecore.note" = "Runs game, render and audio threads on efficiency cores to cut heat and power; restart the game (or reopen the app) to apply";
+"settings.ecore.note" = "Runs game threads on efficiency cores to cut heat and power; with the critical path the game main and submit threads stay on performance cores, so frame rate and frame generation hold better. Restart the game to apply";
+"settings.ecore.off" = "Off";
+"settings.ecore.cores" = "Efficiency cores";
+"settings.ecore.critical" = "Efficiency + critical path";
 "settings.recommended" = "Recommended for this game (tested)";
 "settings.toggle.fullscreen" = "Full screen";
 "settings.toggle.metalHud" = "Show Metal performance HUD";

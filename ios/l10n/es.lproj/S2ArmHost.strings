@@ -427,8 +427,7 @@
 "gfx.filter.nearest" = "Para juegos 2D";
 "gfx.fpsLimit" = "Límite de velocidad de fotogramas";
 "gfx.fpsLimit.none" = "Sin límite";
-"gfx.fpsLimit.native.note" = "Este juego no usa un parche de 60 FPS, así que va a su propia tasa de fotogramas: el límite de 30 no se aplica en esta sesión (limitarlo ralentizaría el juego).";
-"gfx.fpsLimit.note" = "Solo limita la tasa de fotogramas elevada por un parche de 60 FPS; la tasa propia del juego no se limita (limitarla a 30 ralentizaría el juego).";
+
 "gfx.resolution" = "Resolución de renderizado";
 "gfx.brightness" = "Brillo";
 "gfx.brightness.system" = "Seguir el sistema";
@@ -556,7 +555,10 @@
 "settings.toggle.diagRun" = "Ejecución de diagnóstico (próxima sesión)";
 "settings.diagRun.note" = "Activa, cierra la app desde el selector de apps e inicia este juego de nuevo. Permanece donde aparece el problema durante al menos 3 minutos, luego exporta el diagnóstico. Se aplica solo a la próxima sesión; esa sesión se ejecutará más lento.";
 "settings.docked.note" = "Imagen más nítida, pero consume más energía y calienta más; no se recomienda en un teléfono";
-"settings.ecore.note" = "Ejecuta el juego, el renderizado y el audio en núcleos de eficiencia para reducir calor y consumo; reinicia el juego para aplicar";
+"settings.ecore.note" = "Ejecuta los hilos del juego en núcleos de eficiencia para reducir calor y consumo; con la ruta crítica, el hilo principal y el hilo de submit del juego se quedan en núcleos de rendimiento y se mantienen mejor los fps y la interpolación. Reinicia el juego para aplicar";
+"settings.ecore.off" = "Desactivado";
+"settings.ecore.cores" = "Núcleos de eficiencia";
+"settings.ecore.critical" = "Eficiencia + ruta crítica";
 "settings.recommended" = "Recomendado para este juego (probado)";
 "settings.toggle.fullscreen" = "Pantalla completa";
 "settings.toggle.metalHud" = "Mostrar HUD de rendimiento de Metal";

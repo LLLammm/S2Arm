@@ -427,8 +427,7 @@
 "gfx.filter.nearest" = "2D ゲーム向け";
 "gfx.fpsLimit" = "フレームレート上限";
 "gfx.fpsLimit.none" = "無制限";
-"gfx.fpsLimit.native.note" = "このゲームは60fpsパッチを使っていないため、ゲーム本来のフレームレートで動作します。今回の30上限は適用されません（30に抑えるとゲームが遅くなります）。";
-"gfx.fpsLimit.note" = "60fpsパッチで引き上げたフレームレートだけを制限します。ゲーム本来のフレームレートは抑えません（30に抑えるとゲームが遅くなります）。";
+
 "gfx.resolution" = "レンダリング解像度";
 "gfx.brightness" = "明るさ";
 "gfx.brightness.system" = "システムに従う";
@@ -556,7 +555,10 @@
 "settings.toggle.diagRun" = "診断セッション(次回)";
 "settings.diagRun.note" = "オンにしてから App スイッチャーで App を終了し、このゲームを再度起動してください。問題が発生する場所で少なくとも 3 分間待機してから、診断パッケージをエクスポートしてください。次回セッションのみに適用され、そのセッションは動作が遅くなります。";
 "settings.docked.note" = "より鮮明な画質ですが、消費電力が増え発熱も大きくなります。iPhone では推奨されません";
-"settings.ecore.note" = "ゲーム・描画・音声スレッドを高効率コア優先で実行し、発熱と消費電力を抑えます。ゲーム再起動で反映されます";
+"settings.ecore.note" = "ゲームスレッドを高効率コア（小核）で実行し、発熱と消費電力を抑えます。「高効率コア＋クリティカルパス」はゲームのメインスレッドと submit スレッドを高性能コアに残し、フレームレートと補間がより安定します。ゲーム再起動で反映されます";
+"settings.ecore.off" = "オフ";
+"settings.ecore.cores" = "高効率コア";
+"settings.ecore.critical" = "高効率コア＋クリティカルパス";
 "settings.recommended" = "このゲームのおすすめ（検証済み）";
 "settings.toggle.fullscreen" = "全画面";
 "settings.toggle.metalHud" = "Metal 性能浮層を表示";

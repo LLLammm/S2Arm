@@ -76,10 +76,10 @@ static void s2a_brightness_apply_live(id value) {
 @end
 
 static NSArray *toggleKeys(void) {
-    return @[@"S2ANS2ProAdapterEnabled", @"S2APhoneGyro", @"S2APhoneHaptics", @"S2ADiagExportOnOpen", @"S2ADevHUD", @"MetalHUDForceEnabled", @"S2AWidescreen", @"S2AFps60", @"S2A.touchHud", @"S2ADockedMode", @"S2ADiagRunNext", @"S2APerfHUD", @"S2ASnapshot", @"S2AEcoreMode"];
+    return @[@"S2ANS2ProAdapterEnabled", @"S2APhoneGyro", @"S2APhoneHaptics", @"S2ADiagExportOnOpen", @"S2ADevHUD", @"MetalHUDForceEnabled", @"S2AWidescreen", @"S2AFps60", @"S2A.touchHud", @"S2ADockedMode", @"S2ADiagRunNext", @"S2APerfHUD", @"S2ASnapshot"];   // 能效核模式（原下标 13）改三态下拉、不走开关表（cellForGroup 的 kind == 13 分支）
 }
 static NSArray *toggleTitles(void) {
-    return @[S2AL(@"vpad.menu.ns2pro"), S2AL(@"vpad.menu.gyro"), S2AL(@"settings.toggle.phoneHaptics"), S2AL(@"settings.toggle.diagOnOpen"), S2AL(@"settings.toggle.devHud"), S2AL(@"settings.toggle.metalHud"), S2AL(@"settings.toggle.fullscreen"), S2AL(@"cpatch.group.fps"), S2AL(@"settings.toggle.touchHud"), S2AL(@"settings.toggle.docked"), S2AL(@"settings.toggle.diagRun"), S2AL(@"vpad.menu.hud"), S2AL(@"settings.toggle.snapshot"), S2AL(@"settings.toggle.ecore")];
+    return @[S2AL(@"vpad.menu.ns2pro"), S2AL(@"vpad.menu.gyro"), S2AL(@"settings.toggle.phoneHaptics"), S2AL(@"settings.toggle.diagOnOpen"), S2AL(@"settings.toggle.devHud"), S2AL(@"settings.toggle.metalHud"), S2AL(@"settings.toggle.fullscreen"), S2AL(@"cpatch.group.fps"), S2AL(@"settings.toggle.touchHud"), S2AL(@"settings.toggle.docked"), S2AL(@"settings.toggle.diagRun"), S2AL(@"vpad.menu.hud"), S2AL(@"settings.toggle.snapshot")];
 }
 static UILabel *textLabel(UIFontTextStyle style) {
     UILabel *label = [UILabel new]; label.font = [UIFont preferredFontForTextStyle:style];
@@ -389,10 +389,10 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     control.accessibilityLabel = toggleTitles()[index]; control.accessibilityIdentifier = [@"settings." stringByAppendingString:key];
     // 主机模式（#352，维护者 11-09：手机缺省掌机，玩家可自己开）：标题下一行写明代价——更耗电换画质，手机上不建议开
     // 诊断局（#438）同样在标题下写一行：怎么用、只管下一局、会变慢
-    if ([key isEqualToString:@"S2ADockedMode"] || [key isEqualToString:@"S2ADiagRunNext"] || [key isEqualToString:@"S2ASnapshot"] || [key isEqualToString:@"S2AEcoreMode"]) {
+    if ([key isEqualToString:@"S2ADockedMode"] || [key isEqualToString:@"S2ADiagRunNext"] || [key isEqualToString:@"S2ASnapshot"]) {
         UITableViewCell *sub = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
         sub.textLabel.text = cell.textLabel.text; sub.textLabel.font = cell.textLabel.font; sub.textLabel.adjustsFontForContentSizeCategory = YES; sub.textLabel.numberOfLines = 0;
-        sub.detailTextLabel.text = [key isEqualToString:@"S2ADiagRunNext"] ? S2AL(@"settings.diagRun.note") : [key isEqualToString:@"S2ASnapshot"] ? S2AL(@"settings.snapshot.note") : [key isEqualToString:@"S2AEcoreMode"] ? S2AL(@"settings.ecore.note") : S2AL(@"settings.docked.note"); sub.detailTextLabel.numberOfLines = 0; sub.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        sub.detailTextLabel.text = [key isEqualToString:@"S2ADiagRunNext"] ? S2AL(@"settings.diagRun.note") : [key isEqualToString:@"S2ASnapshot"] ? S2AL(@"settings.snapshot.note") : S2AL(@"settings.docked.note"); sub.detailTextLabel.numberOfLines = 0; sub.detailTextLabel.textColor = UIColor.secondaryLabelColor;
         sub.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]; sub.detailTextLabel.adjustsFontForContentSizeCategory = YES;
         if ([key isEqualToString:@"S2ADockedMode"]) sub.detailTextLabel.text = recommended_note(key, sub.detailTextLabel.text);   // 逐款缺省（11-27）
         sub.selectionStyle = UITableViewCellSelectionStyleNone; cell = sub;
@@ -497,7 +497,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     return group == 0 ? (NSInteger)[self graphicsRows].count : 0;
 }
 // 画面组的行（11-13 维护者撤掉我方 60 帧与通用满屏，只用社区补丁）：画质四项 → 满屏（这款有宽屏补丁才列）→ 帧率（有帧率补丁才列）→ 运行模式；
-//   值 0–3 = 画质选项序号，6 / 7 / 9 = toggleKeys 序号（满屏 / 帧率 / 运行模式）
+//   值 0–3 = 画质选项序号，6 / 7 / 9 = toggleKeys 序号（满屏 / 帧率 / 运行模式），13 = 能效核模式（三态下拉，cellForGroup 特判）
 // 这款帧率补丁的档位（目标帧率去重升序，取不到目标的当 60；11-13 维护者：60 / 120 都带进去，玩家自己切）
 - (NSArray<NSNumber *> *)fpsLevels {
     NSMutableOrderedSet *s = [NSMutableOrderedSet orderedSet];
@@ -513,7 +513,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     if (fpsP) [rows addObject:@7];
     if (fpsP && [self fpsLevels].count > 1) [rows addObject:@20];   // 帧率档位（两档以上才列）
     [rows addObject:@9];
-    [rows addObject:@13];   // 能效核模式（小核运行，S2AEcoreMode）：强制 UTILITY QoS 并关闭实时约束，降发热省电
+    [rows addObject:@13];   // 能效核模式（小核运行，S2AEcoreMode）三态：关 / 小核（全部游戏线程落能效核，降发热省电）/ 小核＋关键路径（主线程与提交线程留性能核，帧率与补帧更稳）
     return rows;
 }
 - (UITableViewCell *)cellForGroup:(NSInteger)group row:(NSInteger)row {
@@ -605,6 +605,21 @@ static NSString *recommended_note(NSString *key, NSString *note) {
                 if (s2a_cpatch_fps_pick) s2a_cpatch_fps_pick((int)v);
                 [weakSelf refresh];
             } identifier:@"settings.fpsPick"];
+        }
+        if (kind == 13) {   // 能效核模式（S2AEcoreMode）三态：关 / 小核 / 小核＋关键路径（12-12 host (1).log：=1 档提交线程被压到能效核，
+            //   提交墙钟 15–41 ms、游戏 19.5–30 帧、补帧跳过 27%——「关键路径」档把主线程与提交线程留在性能核，其余照落能效核；重开游戏生效）
+            NSArray<NSString *> *values = @[@"0", @"1", @"critical"];
+            NSString *cur = s2a_ios_ecore_mode();   // 旧布尔 YES 按「小核」读（s2a_ios_ecore_mode_in），不 implicit 升 critical
+            NSInteger sel = cur ? (NSInteger)[values indexOfObject:cur] : 0;
+            if (sel < 0 || sel >= (NSInteger)values.count) sel = 0;
+            return [self dropdown:S2AL(@"settings.toggle.ecore") note:S2AL(@"settings.ecore.note")
+                          labels:@[S2AL(@"settings.ecore.off"), S2AL(@"settings.ecore.cores"), S2AL(@"settings.ecore.critical")]
+                        selected:sel enabled:^BOOL(NSInteger i) { (void)i; return YES; } choose:^(NSInteger i) {
+                if (i == sel) return;
+                // 写「0」而不是删键：旧布尔可能存着 YES（App 层 / 本款层），删本款层压不住它；显式「0」把两层都盖住（读法见 s2a_ios_ecore_mode_in）
+                [s2a_ios_settings_defaults() setObject:values[i] forKey:@"S2AEcoreMode"];
+                [weakSelf refresh];
+            } identifier:@"settings.ecore"];
         }
         if (kind >= 6) return [self toggleCell:kind];
         row = kind;

@@ -401,8 +401,7 @@
 "gfx.filter.nearest" = "2D 遊戲專用";
 "gfx.fpsLimit" = "幀率上限";
 "gfx.fpsLimit.none" = "不限";
-"gfx.fpsLimit.native.note" = "這款沒有開 60 幀補丁，按遊戲自己的幀率跑：上限 30 這一局不生效（壓到 30 遊戲會變慢）。";
-"gfx.fpsLimit.note" = "只限制 60 幀補丁抬高的幀率；遊戲本來的幀率不壓（壓到 30 遊戲會變慢）。";
+
 "gfx.resolution" = "渲染解析度";
 "gfx.brightness" = "畫面亮度";
 "gfx.brightness.system" = "跟隨系統";
@@ -530,7 +529,10 @@
 "settings.toggle.diagRun" = "診斷局（下一局）";
 "settings.diagRun.note" = "開啟後從背景滑掉、重新進入這款遊戲，到出問題的地方停留 3 分鐘以上，再匯出診斷包。只影響下一局，那一局的畫面會變慢。";
 "settings.docked.note" = "畫質更高，但更耗電、更容易發燙；不建議在手機上開啟";
-"settings.ecore.note" = "優先以節能核心（小核）執行遊戲、算繪與音訊，大幅降低發熱與耗電；重新開啟遊戲生效";
+"settings.ecore.note" = "遊戲執行緒優先排到節能核心（小核），降發熱省電；「小核＋關鍵路徑」把遊戲主執行緒與提交執行緒留在效能核，幀率與補幀更穩。重開遊戲生效";
+"settings.ecore.off" = "關";
+"settings.ecore.cores" = "小核模式";
+"settings.ecore.critical" = "小核＋關鍵路徑";
 "settings.recommended" = "本款推薦（實測過）";
 "settings.toggle.metalHud" = "顯示 Metal 效能浮層";
 "settings.toggle.phoneHaptics" = "手機震動";

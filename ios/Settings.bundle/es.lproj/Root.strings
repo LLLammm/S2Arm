@@ -3,6 +3,8 @@
 "Docked mode is how the Switch runs in its dock; when off, Handheld mode is used. The actual resolution and quality are up to the game; this is set separately from the compatible / high-performance run mode. Takes effect on next launch." = "El modo acoplado es como funciona la Switch en su base; cuando está desactivado, se usa el modo portátil. La resolución y calidad reales dependen del juego; esto se configura por separado del modo de ejecución compatible / alto rendimiento. Se aplica en el siguiente inicio.";
 "Docked Mode" = "Modo acoplado";
 "Efficiency Cores Only" = "Solo núcleos de eficiencia";
+"Efficiency Cores" = "Núcleos de eficiencia";
+"Efficiency Cores + Critical Path" = "Eficiencia + ruta crítica";
 "Graphics (Restart the Game to Apply)" = "Gráficos (reiniciar el juego para aplicar)";
 "Scales relative to the game’s current render size and keeps widescreen. A lower scale reduces graphics load; a higher scale improves sharpness but uses more power and memory. Some textures are still processed at the game’s original size." = "Escala en relación al tamaño de renderizado actual del juego y mantiene la pantalla panorámica. Una escala menor reduce la carga gráfica; una escala mayor mejora la nitidez pero consume más energía y memoria. Algunas texturas se procesan aún al tamaño original del juego.";
 "Render Resolution Scale" = "Escala de resolución de renderizado";

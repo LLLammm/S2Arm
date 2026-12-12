@@ -73,7 +73,8 @@ NSArray *s2a_ios_per_game_keys(void) {
              @"S2AAudioDevice", @"S2AAudioVsSpeakers", @"S2AAudioVsHeadphones",   // 输出设备类型 + 两个虚拟环绕开关（#189 后续，5.1 虚拟环绕第二片，按游戏存）
              @"S2AKeyboardMap",   // 外接键盘键位（ios/keyboard_settings.m，#1869）：按款存，同 Mac 启动器每款一份 input.json
              @"S2AMouseOff",     // 改键页「使用鼠标 / 触控板」关掉（#2072）：按款存，同键位一起设为所有游戏的默认
-             @"S2AEcoreMode",    // 能效核模式（小核运行）：按款存，导出 S2A_ECORE=1 + S2A_AUDIO_SCHED=utility，下次启动生效
+             @"S2AEcoreMode",    // 能效核模式（小核运行）：按款存，三态——没存 / "0" = 关；"1" = 小核（导出 S2A_ECORE=1 + S2A_AUDIO_SCHED=utility）；
+                                //   "critical" = 小核＋关键路径豁免（只导 S2A_ECORE=critical，音频落电源档缺省）；旧布尔 YES 按 "1" 读（s2a_ios_ecore_mode_in）；下次启动生效
              @"S2AHdrSdrMap"];    // S4「SDR 转 HDR」按款开关（#625 第二阶段 PR-B，评审终稿：只放游戏库每款设置页）：按款存（缺省关 = 字节级回现状，起局只转玩家明确拨过的开 1 / 关 0——不联动 S2A_HDR）
 }
 NSArray<NSString *> *s2a_ios_game_languages(void) {
@@ -175,6 +176,14 @@ NSUserDefaults *s2a_ios_settings_defaults_for(NSString *gid) {
 }
 static NSString *current_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_ID"); return g && *g ? @(g) : nil; }
 NSUserDefaults *s2a_ios_settings_defaults(void) { return s2a_ios_settings_defaults_for(current_gid()); }
+// 能效核模式三态读法（S2AEcoreMode）：字符串 "1" / "critical" 照读；旧布尔 YES = 小核（@"1"，不 implicit 升 critical）、NO / 其它值 / 没存过 = 关（nil）
+NSString *s2a_ios_ecore_mode_in(NSUserDefaults *defaults) {
+    id v = [defaults objectForKey:@"S2AEcoreMode"];
+    if ([v isKindOfClass:NSString.class]) return [v isEqual:@"critical"] || [v isEqual:@"1"] ? v : nil;
+    if ([v isKindOfClass:NSNumber.class]) return [(NSNumber *)v boolValue] ? @"1" : nil;
+    return nil;
+}
+NSString *s2a_ios_ecore_mode(void) { return s2a_ios_ecore_mode_in(s2a_ios_settings_defaults()); }
 void s2a_ios_settings_layers(NSUserDefaults *__strong *game, NSUserDefaults *__strong *app) {
     NSUserDefaults *d = s2a_ios_settings_defaults();
     BOOL layered = [d isKindOfClass:S2AGameLayeredDefaults.class];
@@ -372,7 +381,7 @@ NSDictionary *s2a_ios_graphics_snapshot(NSUserDefaults *defaults) {
         snapshot[key] = [defaults objectForKey:key] ? @([defaults boolForKey:key]) : @YES;
     snapshot[@"S2AFps60Manual"] = @([defaults boolForKey:@"S2AFps60Manual"]);
     snapshot[@"S2ADockedMode"] = [defaults objectForKey:@"S2ADockedMode"] ? @([defaults boolForKey:@"S2ADockedMode"]) : @([s2a_ios_game_default(nil, @"docked") isEqual:@"docked"]);   // 没选过：本款逐款缺省，没有 = 掌机
-    snapshot[@"S2AEcoreMode"] = @([defaults boolForKey:@"S2AEcoreMode"]);
+    snapshot[@"S2AEcoreMode"] = s2a_ios_ecore_mode_in(defaults) ?: @"0";   // 三态字符串（旧布尔按 s2a_ios_ecore_mode_in 归一）：「完成」比对重启项用
     return snapshot;
 }
 
@@ -468,13 +477,23 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
         apply_environment("S2A_DOCKED", @(docked));
         fprintf(stderr, "[S2A 画面设置] S2A_DOCKED=%s（本 App 设置）\n", docked);
     } else fprintf(stderr, "[S2A 画面设置] S2A_DOCKED 没选过：不写，按逐款缺省 / 缺省掌机\n");
-    // 能效核模式（小核运行）：按款存 S2AEcoreMode，开时导出 S2A_ECORE=1 与 S2A_AUDIO_SCHED=utility，跳过实时声明并将各线程排到能效核（启动环境显式值优先）。
+    // 能效核模式（小核运行）三态，按款存 S2AEcoreMode（s2a_ios_ecore_mode_in 读，旧布尔 YES 按「小核」）：
+    //   "1" = 全部游戏线程落能效核（S2A_ECORE=1 + 音频 utility，跳过实时声明）；
+    //   "critical" = 关键路径豁免（S2A_ECORE=critical：游戏主线程与提交线程留性能核 USER_INTERACTIVE，其余照 =1 落能效核；
+    //   实时声明保留、音频落电源档缺省——runtime/include/s2a_qos.h、runtime/src/gfxmode.c）；关 / 没选过 = 不导出。
+    //   启动环境显式值优先；下次启动生效（进程内重启走 s2a_ios_reapply_graphics_settings 撤销重落）。
     const char *ecore = getenv("S2A_ECORE");
     if (ecore) fprintf(stderr, "[S2A 画面设置] S2A_ECORE=%s（启动环境）\n", ecore);
-    else if ([defaults boolForKey:@"S2AEcoreMode"]) {
-        apply_environment("S2A_ECORE", @"1");
-        if (!getenv("S2A_AUDIO_SCHED")) apply_environment("S2A_AUDIO_SCHED", @"utility");
-        fprintf(stderr, "[S2A 画面设置] S2A_ECORE=1（本 App 设置：能效核模式，音频调度 utility）\n");
+    else {
+        NSString *mode = s2a_ios_ecore_mode();
+        if ([mode isEqual:@"1"]) {
+            apply_environment("S2A_ECORE", @"1");
+            if (!getenv("S2A_AUDIO_SCHED")) apply_environment("S2A_AUDIO_SCHED", @"utility");
+            fprintf(stderr, "[S2A 画面设置] S2A_ECORE=1（本 App 设置：能效核模式，音频调度 utility）\n");
+        } else if ([mode isEqual:@"critical"]) {
+            apply_environment("S2A_ECORE", @"critical");
+            fprintf(stderr, "[S2A 画面设置] S2A_ECORE=critical（本 App 设置：能效核＋关键路径豁免，音频落电源档缺省）\n");
+        }
     }
     // 帧率档位（11-13 维护者：60 / 120 帧补丁都带进去，玩家自己选）：存 S2AFpsPick（0 = 自动：不超过 60 帧的最高一档），运行时 runtime/src/cpatch.c fps_pick 读
     if (!getenv("S2A_FPS_PICK")) {

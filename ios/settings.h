@@ -54,6 +54,12 @@ NSArray *s2a_ios_per_game_keys(void);
 // 本款那一层和 App 级分开拿（改键页「设为所有游戏的默认」，#1987）：分层对象读本款没有时会回落 App 级，看不出「这款自己存过没有」。
 //   多款容器选了游戏：*game = S2AGame.<游戏号>（与 s2a_ios_settings_defaults 写的是同一个对象）、*app = App 级；单款壳 / 没选游戏：*game = App 级、*app = nil
 void s2a_ios_settings_layers(NSUserDefaults *__strong *game, NSUserDefaults *__strong *app);
+// 能效核模式（S2AEcoreMode，按款存）三态读法：nil = 关（没选过 / 选过关 / 旧布尔 NO），@"1" = 小核模式（全部游戏线程落能效核），
+//   @"critical" = 小核＋关键路径豁免（游戏主线程与提交线程留在性能核，runtime/include/s2a_qos.h；12-12 host (1).log：=1 档提交线程
+//   被压到能效核 1.18–2.46 GHz、提交墙钟 15–41 ms，游戏 19.5–30 帧，补帧「跑不满 / 帧来晚」跳过 27%）。旧版本存的是布尔：
+//   YES 按 @"1" 读、不 implicit 升 critical。导出在 s2a_ios_apply_graphics_settings（"1" 加音频 utility；critical 音频落电源档缺省）；设置页按它画当前态。
+NSString *s2a_ios_ecore_mode(void);
+NSString *s2a_ios_ecore_mode_in(NSUserDefaults *defaults);
 // 游戏语言（定义表 launchers/shared/game_settings.v1.json 的 language，11-13）：按款存（per_game_keys），值是宿主枚举名；没存 / "system" = 跟随系统
 //   （服务层读本 App 首选语言）。起局时 s2a_ios_apply_graphics_settings 落成 S2A_SYSTEM_LANGUAGE。列表与定义表 options 同序（pack/jobs/tests/test_community.py test_game_language_ios_same_as_table 核）
 #define S2AGameLanguageKey @"S2AGameLanguage"

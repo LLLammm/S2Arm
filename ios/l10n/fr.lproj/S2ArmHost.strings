@@ -427,8 +427,7 @@
 "gfx.filter.nearest" = "Pour les jeux 2D";
 "gfx.fpsLimit" = "Limite de fréquence d'images";
 "gfx.fpsLimit.none" = "Illimitée";
-"gfx.fpsLimit.native.note" = "Ce jeu n'utilise pas de correctif 60 FPS : il tourne à sa propre fréquence. La limite de 30 ne s'applique pas pour cette session (la brider ralentirait le jeu).";
-"gfx.fpsLimit.note" = "Ne limite que la fréquence relevée par un correctif 60 FPS ; la fréquence propre du jeu n’est jamais bridée (la brider à 30 ralentirait le jeu).";
+
 "gfx.resolution" = "Résolution de rendu";
 "gfx.brightness" = "Luminosité";
 "gfx.brightness.system" = "Suivre le système";
@@ -556,7 +555,10 @@
 "settings.toggle.diagRun" = "Session de diagnostic (prochaine session)";
 "settings.diagRun.note" = "Activez, fermez l'app depuis le sélecteur d'apps et relancez ce jeu. Restez à l'endroit où le problème apparaît pendant au moins 3 minutes, puis exportez le diagnostic. S'applique uniquement à la prochaine session ; cette session sera plus lente.";
 "settings.docked.note" = "Image plus nette, mais consommation et température plus élevées ; déconseillé sur un téléphone";
-"settings.ecore.note" = "Exécute le jeu, le rendu et l'audio sur les cœurs d'efficacité pour réduire la chauffe et la consommation ; redémarrez le jeu pour appliquer";
+"settings.ecore.note" = "Exécute les threads du jeu sur les cœurs d'efficacité pour réduire la chauffe et la consommation ; avec le chemin critique, le thread principal et le thread de submit du jeu restent sur les cœurs de performance, pour des fps et une interpolation plus stables. Redémarrez le jeu pour appliquer";
+"settings.ecore.off" = "Désactivé";
+"settings.ecore.cores" = "Cœurs d'efficacité";
+"settings.ecore.critical" = "Efficacité + chemin critique";
 "settings.recommended" = "Recommandé pour ce jeu (testé)";
 "settings.toggle.fullscreen" = "Plein écran";
 "settings.toggle.metalHud" = "Afficher l'overlay de performances Metal";

@@ -3,6 +3,8 @@
 "Docked mode is how the Switch runs in its dock; when off, Handheld mode is used. The actual resolution and quality are up to the game; this is set separately from the compatible / high-performance run mode. Takes effect on next launch." = "Le mode Station d'accueil correspond au fonctionnement de la Switch dans son dock ; désactivé, le mode Portable est utilisé. La résolution et la qualité réelles dépendent du jeu ; ce réglage est distinct du mode d'exécution compatible / haute performance. Prend effet au prochain lancement.";
 "Docked Mode" = "Mode Station d'accueil";
 "Efficiency Cores Only" = "Cœurs d'efficacité uniquement";
+"Efficiency Cores" = "Cœurs d'efficacité";
+"Efficiency Cores + Critical Path" = "Efficacité + chemin critique";
 "Graphics (Restart the Game to Apply)" = "Graphismes (redémarrer le jeu pour appliquer)";
 "Scales relative to the game’s current render size and keeps widescreen. A lower scale reduces graphics load; a higher scale improves sharpness but uses more power and memory. Some textures are still processed at the game’s original size." = "Mise à l'échelle relative à la taille de rendu actuelle du jeu, en conservant le format large. Une échelle inférieure réduit la charge graphique ; une échelle supérieure améliore la netteté mais augmente la consommation et l'utilisation mémoire. Certaines textures restent traitées à la taille d'origine du jeu.";
 "Render Resolution Scale" = "Échelle de résolution de rendu";
