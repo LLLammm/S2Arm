@@ -54,6 +54,9 @@ def main(argv=None):
     print(f"[fast] engine.json：{identity[:16]}", flush=True)
     shell = Path(a.shell).resolve()
     bundle_win.check_shells(shell)
+    # 基包拷来的旧壳先删：copy_shells 的 copytree 不覆盖已存在目录（dirs_exist_ok=False），首跑红在 FileExistsError
+    for stale in (target / "Shell", target / "Shell-tvOS"):
+        shutil.rmtree(stale, ignore_errors=True)
     bundle_win.copy_shells(target, shell)
     bundle_win.smoke_reader(target / "Runtime", engine)
     if not a.skip_dotnet:
