@@ -192,13 +192,19 @@ def bundle(target, shell, tzdata, fonts, tv_shell=None):
     sys.path.insert(0, str(ROOT / "tools")); import patch_pack
     why = patch_pack.stage_snapshot(str(target / "CommunityPatches"))
     say("[组装] 社区补丁快照：" + ("已放进 CommunityPatches" if not why else f"🟡 {why}，本版启动器不带本地补丁库"))
-    # 覆盖更新读这个版本号：最近的发版 tag（同 Mac build_app 的 CFBundleShortVersionString）
-    # 只认发布 tag：impactor-* 这类 tag 离 HEAD 更近，裸 describe 抓到它就报红（12-12 本地整包与 CI windows job 同红于此：impactor-v2.7.3-s2a8 不是 vX.Y.Z）
-    tag = subprocess.check_output(["git", "-C", str(ROOT), "describe", "--tags", "--match", "v*", "--abbrev=0"], text=True).strip()
-    match = re.fullmatch(r"v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)", tag)   # 测试版 v0.6.0-test.1 原样写（更新器按语义版本比：测试版 < 同号正式版，11-19）
-    if not match:
-        raise SystemExit(f"【红】最近的 tag {tag} 不是 vX.Y.Z（或测试版 vX.Y.Z-test.N），发版前要先打 tag")
-    (target / "version.txt").write_text(match[1] + "\n", encoding="ascii")
+    # 覆盖更新读这个版本号（同 Mac build_app 的 CFBundleShortVersionString；三端同号的口径 = pack/jobs/core.py release_version）：
+    #   HEAD 正好落在发版 tag 上 → 用它（测试版 vX.Y.Z-test.N 原样写，更新器按语义版本比：测试版 < 同号正式版，11-19）；
+    #   否则 → 仓库里版本号最大的发版 tag。不用 describe 找：它只认 HEAD 的祖先——v0.7.2 打在同步点之后（aa9e94945），
+    #   describe --match v* 在本仓找到的是 v0.5.0；fork 克隆不带 tag 时 CI 更是「No names found」（12-12 windows job 两红同源于此）。
+    #   impactor-* 这类工具 tag 不参与（release_version 只认 v[0-9]*、-test 不算发版号）。
+    sys.path.insert(0, str(ROOT / "pack/jobs"))
+    from core import release_version
+    exact = subprocess.run(["git", "-C", str(ROOT), "describe", "--tags", "--exact-match", "HEAD"], capture_output=True, text=True).stdout.strip()
+    match = re.fullmatch(r"v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)", exact)
+    version = match[1] if match else release_version(ROOT)
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?", version or ""):
+        raise SystemExit(f"【红】读不到发版号（HEAD 不在发版 tag 上，仓库里也没有 v[0-9]* 发版 tag）：发版前要先打 tag")
+    (target / "version.txt").write_text(version + "\n", encoding="ascii")
     # 给玩家的 AI 用：控制客户端、手册（同 Mac build_app）；用随包 Python 跑，玩家不用另装
     shutil.copy2(ROOT / "launchers/macos/s2armctl.py", target / "s2armctl.py")
     (target / "s2armctl.cmd").write_text('@"%~dp0Runtime\\python\\python.exe" -X utf8 -B -I "%~dp0s2armctl.py" %*\r\n', encoding="ascii", newline="")

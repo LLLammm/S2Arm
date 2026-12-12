@@ -97,8 +97,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0   # bundle_win.py 的 version.txt 要发版 tag（release_version 取仓库里最大的 v[0-9]* tag）：默认深度 1 不带 tag，12-12 CI 红过「No names found」
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
