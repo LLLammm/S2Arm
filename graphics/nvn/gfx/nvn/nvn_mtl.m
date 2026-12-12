@@ -14598,15 +14598,16 @@ __attribute__((visibility("default"))) void s2a_warm_play_now(void) { atomic_sto
 //   11-06 卡顿线 iPhone 旷野之息冷装同包三臂（b1fd0aa24）：2 路 utility 编完 4819 条 179.7 s、头 2 分钟 3 路 utility 4512 条 159.4 s、
 //   2 路 default 5143 条 45.6 s（系统缓存命中三臂相近 1721 / 1635 / 1589）——utility 被排到能效核是慢的主因，加线程几乎不帮；
 //   同停菜单同时长（约 554 s）的整局整机 3 路 utility 2.35 W / 2 路 default 2.37 W，能耗差 1% 内。首遇现建（user-initiated）仍排在它前面
-//   critical 档（关键路径豁免）同样落 UTILITY：豁免名单只有游戏主线程与提交线程（s2a_qos.h 的 S2A_ECORE=critical），预热工人不在其中
+//   critical 档（关键路径豁免）同样落 UTILITY：豁免名单是游戏主线程、提交线程与提交线程同步等的编码 / 影子拷贝 / GPU 完成反馈（s2a_qos.h 的 S2A_ECORE=critical），
+//   预热工人不在其中——它是批量后台活，不在一帧路径上；内存余量不足时按 WARM_ROLL_MIN 让路（warm_bg_worker）
 #define WARM_BG_QOS (s2a_qos_ecore() || s2a_qos_ecore_critical() ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT)
 #ifndef WARM_HOLD_US
-#define WARM_HOLD_US 500000   // 窗外低余量时等多久再看
+#define WARM_HOLD_US 500000   // 低余量让路后等多久再看
 #endif
-// 窗外的后台活：余量 < WARM_ROLL_MIN 时不跑（每领一行看一次，余量回来再接着），急件照编
+// 后台批量活：余量 < WARM_ROLL_MIN 时不跑（每领一行看一次，余量回来再接着），急件照编；窗口外那一遍与转后台后的精确遍共用（warm_bg_worker）
 static int warm_roll_low(void) {
     uint64_t av = 0; int has = mem_avail(&av), low = !warm_roll_ok(has, av);
-    if (low) { static _Atomic int said; if (!atomic_exchange(&said, 1)) MLOG("pipeline prewarm: outside the window held back, memory headroom %llu MB under %llu MB", (unsigned long long)(av >> 20), (unsigned long long)(WARM_ROLL_MIN >> 20)); }
+    if (low) { static _Atomic int said; if (!atomic_exchange(&said, 1)) MLOG("pipeline prewarm: held back, memory headroom %llu MB under %llu MB (urgent lines still built)", (unsigned long long)(av >> 20), (unsigned long long)(WARM_ROLL_MIN >> 20)); }
     return low;
 }
 #ifndef WARM_BG_TASK
@@ -14627,7 +14628,10 @@ static void warm_bg_worker(warm_bg *b) {
             long j = atomic_fetch_add(&b->bnext, 1); if (j >= b->n) break; warm_base_step(b->tasks, j); }
     }
     for (;;) { if (dm_gfx_session_stopping()) break;
-        if (b->base_first && warm_roll_low()) { if (!warm_bg_urgent(b)) usleep(WARM_HOLD_US); continue; }
+        // 内存余量低于 WARM_ROLL_MIN 时让路（与窗口外那一遍同一条判据）。原先只有 base_first 支查，转后台的「之后的启动」
+        //   （WARM_WHY_LATER → base_first = 0）整段不查：12-12 0400486024DEC000 冷启动（critical）余量 950–1195 MB 仍继续编 3157 行，
+        //   进程 footprint 1.8 → 7.3 GB、Metal 已分配 1.0 → 5.0 GB（host (2).log）。急件照编，余量回来再接着
+        if (warm_roll_low()) { if (!warm_bg_urgent(b)) usleep(WARM_HOLD_US); continue; }
         long i = warm_pick(&b->next, b->n); if (i < 0) break; atomic_fetch_add(&g_warm_bg_after_cap, 1); WARM_BG_TASK(b->tasks[(NSUInteger)i]); }
     if (atomic_fetch_sub(&b->left, 1) == 1) MLOG("pipeline prewarm: background workers done in %.1f s (window %ld lines); pulling bases %llu from the package, %llu built, %llu failed", (bp_now() - b->t0) / 1e9, b->wm,
         (unsigned long long)atomic_load(&g_hy_pb_pkg), (unsigned long long)atomic_load(&g_hy_pb_built), (unsigned long long)atomic_load(&g_hy_pb_fail));
@@ -14766,15 +14770,17 @@ static void warm_start(void) {
         dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ warm_finish(); }); } });
 }
 // 云端种子按需表（11-29 #1842，nvn_warm.h warm_od）：本局读一次（开局 warm_start 见到文件就读；起局后才下到的，cloud_seed.m 写好时 s2a_warm_cloud_arrived 读）。
-//   游戏登记一对着色器（prog_get → cloud_od_bump，在首次用它绘制之前）时，表里这一对的管线行交给一条后台串行队列建（WARM_BG_QOS，编好的照常写进设备归档）；
+//   游戏登记一对着色器（prog_get → cloud_od_bump，在首次用它绘制之前）时，表里这一对的管线行交给一条串行队列建（S2A_QOS_SHADER_URGENT，编好的照常写进设备归档）；
 //   每行只建一次，没登记过的一行都不建。表读成之前已登记的程序不补（首遇照常走首遇路径）。
 //   11-28 0400486024DEC000 首装（种子起局后才下到、进新场景约 550 条首遇在提交线程上现编 30 秒）那件仍由这里接住：进场景时游戏先登记程序，这一对的行随即在后台建
+//   12-12 0400486024DEC000 冷启动（critical，host (2).log）：队列原用 WARM_BG_QOS（能效核），登记后仍排队 58–78 ms 才开编，游戏紧接着的首绘就在等它；
+//     按需行不是纯后台活（正是首遇在等的那几行），提到 S2A_QOS_SHADER_URGENT（USER_INITIATED，ECORE 档照表落能效核）；批量预热仍走 WARM_BG_QOS
 static os_unfair_lock g_cd_lock = OS_UNFAIR_LOCK_INIT;
 static warm_od g_cd;                      // 下标（g_cd_lock）
 static NSArray<WarmTask *> *g_cd_tasks;   // 表的行（读成后不变）
 static _Atomic int g_cd_loaded;           // 本局读过了（读一次）
 static _Atomic uint64_t g_cd_built;       // 按需交出去的行数
-static dispatch_queue_t cloud_od_queue(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.cloud-od", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, WARM_BG_QOS, 0)); }); return q; }
+static dispatch_queue_t cloud_od_queue(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.cloud-od", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, s2a_qos(S2A_QOS_SHADER_URGENT), 0)); }); return q; }
 static void cloud_od_load(NSString *path) {
     if (!path || atomic_exchange(&g_cd_loaded, 1)) return;
     long lines = 0; NSArray<WarmTask *> *ts = warm_parse(@[path], &lines);
