@@ -25,6 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CACHE = ROOT / "build/macos/runtime-sources"
 sys.path.insert(0, str(ROOT / "launchers/shared"))
 import runtime_cache  # noqa: E402
+sys.path.insert(0, str(ROOT / "pack/jobs"))
+from core import mirror_url  # noqa: E402  国内镜像前缀（与 core.download 同一份；S2A_MIRROR=0 关）
 MIN_SPEED, SPEED_TIME = 50 * 1024, 60   # 低于 50 KB/s 持续 60 秒算卡住（curl --speed-limit / --speed-time）
 SPIRV_TOOLS_VERSION, SPIRV_CROSS_VERSION, GLSLANG_VERSION, ZSTD_VERSION = "1.4.357.0", "1.4.363.0", "16.6.0", "1.5.7"
 BASH_VERSION, BASH_PATCHLEVEL = "5.2", 37
@@ -145,7 +147,7 @@ def _download(name, spec, ext=".tar.gz"):
     part = target.with_name(f"{target.name}.part-{os.getpid()}")
     try:
         subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", str(MIN_SPEED), "--speed-time", str(SPEED_TIME),
-                        "--retry", "3", "--retry-all-errors", "-o", str(part), spec["url"]], check=True)
+                        "--retry", "3", "--retry-all-errors", "-o", str(part), mirror_url(spec["url"])], check=True)
         if not good(part):
             raise RuntimeError(f"{name}: sha256 does not match the pinned value")
         os.replace(part, target)

@@ -113,8 +113,10 @@ def python(rt, versions):
     site = module_paths(d)
     # 本机 pip 按目标平台取官方二进制轮子：先进缓存核哈希，再从缓存离线装进 site-packages（不编译）
     target = ["--only-binary=:all:", "--platform", "win_amd64", "--python-version", "3.12", "--implementation", "cp", "--no-deps"]
+    # 轮子缺件时从国内镜像下（S2A_PIP_INDEX 换源、S2A_MIRROR=0 回官方 PyPI）；缓存命中不联网
+    pip_index = [] if os.environ.get("S2A_MIRROR", "1") == "0" else ["-i", os.environ.get("S2A_PIP_INDEX", "https://pypi.tuna.tsinghua.edu.cn/simple")]
     wheels = runtime_cache.wheelhouse(pins(), "win_amd64", lambda folder, missing: subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", *target, "-d", str(folder), *missing], check=True))
+        [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", *pip_index, *target, "-d", str(folder), *missing], check=True))
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile", "--no-index", "--find-links", str(wheels),
                     *target, "--target", str(site), *pins()], check=True, env=dict(os.environ, SOURCE_DATE_EPOCH="1262304000"))   # pip 生成的 .exe 启动器内含打包时刻，钉住才可复现
     import pil_prune   # Pillow 只留出包用得到的（去 AVIF / Tk 扩展；画字留着，下游做包工具要用，#1570；Windows 轮子依赖静态链在 .pyd 里）

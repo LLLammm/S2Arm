@@ -28,6 +28,19 @@ _s2a_fetch_sha256() {
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
+# 国内镜像前缀（与 pack/jobs/core.py 的 mirror_url 同一份口径；S2A_MIRROR=0 关、S2A_GH_MIRROR 换前缀）。
+# 只提速 github 系内容、不改字节——SHA-256 照钉版核；gh api 有登录 / 代理时仍走原地址，镜像只用在 curl 退路上。
+_s2a_mirror_url() {
+    local url=$1
+    [ "${S2A_MIRROR:-1}" = "0" ] && { printf '%s\n' "$url"; return 0; }
+    local gh=${S2A_GH_MIRROR:-https://gh-proxy.com/}
+    case $url in
+    https://github.com/*|https://raw.githubusercontent.com/*|https://objects.githubusercontent.com/*|https://gist.githubusercontent.com/*)
+        printf '%s%s\n' "$gh" "$url" ;;
+    *) printf '%s\n' "$url" ;;
+    esac
+}
+
 # 跑一个把内容写到 stdout 的下载命令，按进展 / 整体时限看守。成功返回 0；失败返回 1，原因写进 _s2a_fetch_reason。
 _s2a_fetch_watch() {
     local out=$1 err=$2 stall=$3 max=$4 pid size last=-1 last_t start rc=0
@@ -74,7 +87,7 @@ s2a_download() (
         fi ;;
     esac
     command -v curl >/dev/null 2>&1 || { echo "【红】下载失败 ${url}：${reasons}没有 curl" >&2; exit 1; }
-    if _s2a_fetch_watch "$out" "$err" "$stall" "$max" curl --fail --location --silent --show-error --no-buffer --connect-timeout 30 "$url"; then exit 0; fi
+    if _s2a_fetch_watch "$out" "$err" "$stall" "$max" curl --fail --location --silent --show-error --no-buffer --connect-timeout 30 "$(_s2a_mirror_url "$url")"; then exit 0; fi
     reasons="${reasons}curl：${_s2a_fetch_reason}"
     case $reasons in
     *下载无进展*) echo "【红】下载无进展 ${url}：$reasons" >&2 ;;

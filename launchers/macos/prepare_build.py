@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 按文件加载本脚本时（单测 importlib）同目录也找得到
 import runtime_sources   # noqa: E402  同目录：构建 venv 的基准解释器跟着随包 Python 的钉版走
 from build_app import release_shell_sdk  # noqa: E402
+sys.path.insert(0, str(ROOT / "pack/jobs"))
+from core import mirror_url  # noqa: E402  国内镜像前缀（与 core.download / runtime_sources 同一份；S2A_MIRROR=0 关）
 REQS = ["tools/rewriter-requirements.txt", "pack/fonts/requirements.txt", "launchers/macos/requirements-runtime.txt"]
 # 公式 → 谁要：出包脚本本身要的 bash 5（随包 Runtime/bin/bash 11-28 起由 runtime_sources.py 钉版源码编，不拷这份）+ C 改写器（runtime/rewriter，CMake 3.18+）+ dav1d 软解兜底（AV1；S2A_DAV1D 缺省 auto 探测本机，
 #   有 AV1 硬解时整条不进构建，见 dav1d_wanted；只有它要 meson / ninja）
@@ -221,7 +223,7 @@ def prepare_gmake(check_only):
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != GMAKE_SHA256:
         cache.unlink(missing_ok=True)
-        p = run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", cache, GMAKE_URL])
+        p = run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", cache, mirror_url(GMAKE_URL)])
         if p.returncode != 0 or not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != GMAKE_SHA256:
             row("GNU Make 4", False, f"钉版源码下载 / 校验失败：{(p.stderr or p.stdout).strip()[-200:]}")
             return None

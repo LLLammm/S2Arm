@@ -576,14 +576,42 @@ def packed_by(engine):
 DOWNLOAD_TIMEOUT = 60   # 秒：连接、以及两次收到数据之间最多等多久（不是整份的总时长：大文件慢慢下照常，连上不给字节的在这么久后报错）
 DOWNLOAD_TRIES = 3      # 网络错（超时 / 断开 / 半截）重下的次数，每次从头写
 
+# 国内镜像（12-12 维护者：GitHub 下载走国内镜像加速）。镜像只提速内容、不改字节——SHA-256 照钉版核，镜像挂了换前缀即可。
+#   S2A_MIRROR=0 整段关掉（回直连）；S2A_GH_MIRROR / S2A_PY_MIRROR / S2A_GNU_MIRROR 分别换某一家的前缀。
+#   GitHub 系（含 release 下载与 raw）走 gh-proxy 一类前缀；python.org / gnu 换国内镜像站。Ci 与出包机同一份代码，默认都走镜像。
+GH_MIRROR = "https://gh-proxy.com/"
+PY_MIRROR = "https://mirrors.huaweicloud.com/"   # python.org/ftp/<rest> → 镜像 + <rest>（<rest> 以 python/ 开头）
+GNU_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/gnu/"
+
+
+def mirror_url(url):
+    """把固定来源地址换成国内镜像前缀（不改字节）。S2A_MIRROR=0 原样返回。"""
+    if os.environ.get("S2A_MIRROR", "1") == "0":
+        return url
+    gh = os.environ.get("S2A_GH_MIRROR", GH_MIRROR)
+    if gh and not gh.endswith("/"): gh += "/"
+    for host in ("https://github.com/", "https://raw.githubusercontent.com/",
+                 "https://objects.githubusercontent.com/", "https://gist.githubusercontent.com/"):
+        if url.startswith(host):
+            return (gh or "") + url
+    py = os.environ.get("S2A_PY_MIRROR", PY_MIRROR)
+    if py and url.startswith("https://www.python.org/ftp/"):
+        return py + url[len("https://www.python.org/ftp/"):]
+    gnu = os.environ.get("S2A_GNU_MIRROR", GNU_MIRROR)
+    if gnu and url.startswith("https://ftp.gnu.org/gnu/"):
+        return gnu + url[len("https://ftp.gnu.org/gnu/"):]
+    return url
+
 
 def download(url, dest, timeout=DOWNLOAD_TIMEOUT, tries=DOWNLOAD_TRIES):
     """打包机取固定来源的件（随包 Python launchers/shared/runtime_cache.py、Impactor、rcodesign 共用）：下全才算，半截删掉；tries 次都失败抛最后一次的 OSError（带地址和原因）。
-    原先用 urllib.request.urlretrieve，它不设超时：12-06 Windows 出包机组装时连上了却一个字节不给，.part 停在 0 字节一直挂着"""
+    原先用 urllib.request.urlretrieve，它不设超时：12-06 Windows 出包机组装时连上了却一个字节不给，.part 停在 0 字节一直挂着。
+    取件前过 mirror_url 换国内镜像（S2A_MIRROR=0 关）；报错里的地址是原地址，便于对回钉版来源。"""
     dest = Path(dest)
+    fetch = mirror_url(url)
     for attempt in range(1, tries + 1):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "S2Arm-build"}), timeout=timeout) as r, open(dest, "wb") as f:
+            with urllib.request.urlopen(urllib.request.Request(fetch, headers={"User-Agent": "S2Arm-build"}), timeout=timeout) as r, open(dest, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
                 want, got = r.headers.get("Content-Length"), f.tell()
                 if want and want.isdigit() and got != int(want):   # read(n) 遇对方提前断开只返回已收的、不报错：按声明长度核
