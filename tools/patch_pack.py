@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -243,32 +244,62 @@ def check_v3(path):
         return None, f'{type(e).__name__}: {e}'
 
 
+def _patch_cache(url):
+    """同一下载站快照的 v3 缓存路径（12-12：dl.s2arm.com 从国内 22 KB/s，244 MB 一份要几小时；下过一次就存下来复用）。
+    缓存根 S2A_PATCH_CACHE，缺省 <运行区>/s2arm/cache/patches（与 runtime_cache 同一处）；按 url 哈希分目录，换快照即换目录。"""
+    base = os.environ.get('S2A_PATCH_CACHE') or os.path.join(
+        os.environ.get('S2A_RUN_ROOT') or os.path.join(os.path.expanduser('~'), '.s2arm/run'), 's2arm/cache/patches')
+    return os.path.join(base, hashlib.sha256(url.encode()).hexdigest()[:16], 'patches-v3.tar')
+
+
 def stage_snapshot(dest_dir, url='https://dl.s2arm.com/patches/v2/' + SNAPSHOT):
     """启动器打包（launchers/macos/build_app.py、launchers/windows/bundle_win.py）：快照放进 <资源>/CommunityPatches/。
-    来源 S2A_PATCH_SNAPSHOT（本机文件）> 下载站；核过自洽才放。取不到 / 不自洽 → 不放、回原因（出包时照样向下载站要，只是离线没有本地库）"""
+    来源 S2A_PATCH_SNAPSHOT（本机文件）> 缓存（_patch_cache）> 下载站；核过自洽才放。取不到 / 不自洽 → 不放、回原因（出包时照样向下载站要，只是离线没有本地库）。
+    to_v3 同输入同字节、check_v3 核自洽，所以缓存命中直接复用，不再下 244 MB、不再逐块 xz。"""
     import urllib.request
     os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, 'patches-v2.tar')
+    dest = os.path.join(dest_dir, 'patches-v3.tar')
+    cache = _patch_cache(url)
+    if os.path.isfile(cache):
+        index3, why3 = check_v3(cache)
+        if index3 is not None:
+            shutil.copy2(cache, dest)
+            return None
     src = os.environ.get('S2A_PATCH_SNAPSHOT')
     try:
         if src:
             data = open(src, 'rb').read()
         else:
+            # 分块读 + 打进度（dl.s2arm.com 从国内常只有几十 KB/s，244 MB 一份要几十分钟；不打进度像卡死）
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'S2Arm-build'}), timeout=60) as r:
-                data = r.read()
+                total = r.headers.get('Content-Length')
+                total = int(total) if total and total.isdigit() else 0
+                chunks, got, mark = [], 0, 0
+                while True:
+                    blk = r.read(1 << 20)
+                    if not blk:
+                        break
+                    chunks.append(blk); got += len(blk)
+                    if got - mark >= (32 << 20):
+                        mark = got
+                        print(f'  社区补丁快照 {got >> 20}/{total >> 20 if total else got >> 20} MB', flush=True)
+                data = b''.join(chunks)
     except OSError as e:
         return f'取不到快照（{type(e).__name__}）'
-    with open(dest + '.tmp', 'wb') as f:
+    v2 = os.path.join(dest_dir, 'patches-v2.tar')
+    with open(v2 + '.tmp', 'wb') as f:
         f.write(data)
-    index, why = check_snapshot(dest + '.tmp')
+    index, why = check_snapshot(v2 + '.tmp')
     if index is None:
-        os.remove(dest + '.tmp'); return f'快照不自洽：{why}'
+        os.remove(v2 + '.tmp'); return f'快照不自洽：{why}'
     # 随包放 v3（分块 xz，省约 11 MB）；转完自查一遍才放，v2 中间件不留
-    v3 = to_v3(dest + '.tmp', os.path.join(dest_dir, 'patches-v3.tar'))
-    os.remove(dest + '.tmp')
+    v3 = to_v3(v2 + '.tmp', dest)
+    os.remove(v2 + '.tmp')
     index3, why = check_v3(v3)
     if index3 is None or set(index3['bundles']) != set(index['bundles']):
         os.remove(v3); return f'v3 快照不自洽：{why or "包数不一致"}'
+    os.makedirs(os.path.dirname(cache), exist_ok=True)   # 存进缓存，下一轮复用（同一份快照不再下）
+    shutil.copy2(v3, cache)
     return None
 
 
