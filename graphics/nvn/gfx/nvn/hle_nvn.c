@@ -3621,6 +3621,12 @@ void nvn_be_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t nvn_be_present_qos(void);
 static uint64_t g_frame;
 static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+// 取图等待的分腿实测（12-12 锯齿排查）：g_acq_wait_ns 记的是「算出来的」可取用时刻差，这几条记各条腿实际花掉的时间——
+//   tick：等显示链接拍（nvn_be_link_wait_tick，含等到拍而 follow 的路）；sleep：睡到图的可取用时刻（mach_wait_until）；
+//   ticket：等这张图上一笔呈现被呈现线程处理完（nvn_be_present_wait）；flip：等 #141 的在屏图被翻走。
+//   随长帧行打出（wall / tick / sleep / ticket / flip / rest）；rest = 整帧 − 呈现路径 − 四条腿 = 游戏 CPU + 提交，是负对照：
+//   rest 大 = 卡在帧自己（游戏 / 提交），腿都小 = 等待归因错了地方。每帧在呈现记账时快照进 lf_rec 并清零（同 g_acq_wait_ns）
+static uint64_t g_acq_lnk_ns, g_acq_sleep_ns, g_acq_tkt_ns, g_acq_flip_ns;
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 // 把真实帧数登记给 nvn2.c（nvn2.c 内的弱定义会遮蔽本强定义，vi::GetLatestFrameNumber / ListFrameHistory 必须走这里，见 nvn2_vi_frames_register）
@@ -3799,7 +3805,9 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
                 int flip = __atomic_load_n(&o->shown, __ATOMIC_RELAXED) != sh;
                 pthread_mutex_unlock(&g_flip_mu);
                 DM_BLOCK_END();
-                __atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0, __ATOMIC_RELAXED);   // 翻走等待计入取图内的呈现队列等待（@pq_wait_ms；原子加：与取图线程并发的另一取图线程也会累计）
+                uint64_t fl = now_ns() - w0;
+                __atomic_fetch_add(&g_pq_wait_ns, fl, __ATOMIC_RELAXED);   // 翻走等待计入取图内的呈现队列等待（@pq_wait_ms；原子加：与取图线程并发的另一取图线程也会累计）
+                __atomic_fetch_add(&g_acq_flip_ns, fl, __ATOMIC_RELAXED);   // 同一段的分腿实测（长帧行 flip）
                 if (flip) { waited = 1; static _Atomic uint64_t wn; uint64_t wk = atomic_fetch_add(&wn, 1) + 1;
                     if (wk <= 20 || !(wk & (wk - 1))) LOG("[nvn] WindowAcquireTexture 撞上还在屏上的那张：图 %d 等了 %.1f ms 等到下一次呈现翻走才交出（真机语义），累计 %llu 次",
                                                            *idx, (now_ns() - w0) / 1e6, (unsigned long long)wk); } }
@@ -3823,8 +3831,8 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         rt_comp_tick(rtp);
         uint64_t p0 = now_ns();
         int follow = 0;   // 这一帧是不是显示链路的节拍控的（等到了节拍）：上屏时节拍器跟着它重新起拍，不再自己走一个周期（nvn_pace_follow）
-        if (nvn_be_link_active()) { t_pace_waits++; if (nvn_be_link_wait_tick(link_vsyncs(o), period ? 2 * period : 33333333ull)) follow = 1; else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
-        else if (wait) sleep_until_ns(at);
+        if (nvn_be_link_active()) { t_pace_waits++; uint64_t l0 = now_ns(); int linked = nvn_be_link_wait_tick(link_vsyncs(o), period ? 2 * period : 33333333ull); g_acq_lnk_ns += now_ns() - l0; if (linked) follow = 1; else if (wait) { uint64_t s0 = now_ns(); sleep_until_ns(at); g_acq_sleep_ns += now_ns() - s0; } }   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
+        else if (wait) { uint64_t s0 = now_ns(); sleep_until_ns(at); g_acq_sleep_ns += now_ns() - s0; }
         pace_follow_set(o, follow);
         pace_ns = now_ns() - p0;
     } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
@@ -3836,7 +3844,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     g_acq_wait_ns += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
-    if (tk) { uint64_t w0 = now_ns(); nvn_be_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }
+    if (tk) { uint64_t w0 = now_ns(); nvn_be_present_wait(tk); uint64_t tw = now_ns() - w0; g_pq_wait_ns += tw; g_acq_tkt_ns += tw; }
     if (s) sync_publish((sync_t *)s, nvn_be_last_fence());   // The swapchain texture becomes available once the commits before this point have completed
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
@@ -3912,7 +3920,7 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Strong defini
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms; unsigned pso, lib, up, rup; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; stl: upload stall breakdown (nvn_be_stall_take)
+typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms; double aw, aln, asl, atk, afl; unsigned pso, lib, up, rup; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; stl: upload stall breakdown (nvn_be_stall_take); aw / aln / asl / atk / afl: 这一帧取图里的等待分腿实测（wall 算出的 / tick / sleep / ticket / flip，见 g_acq_* 的注释）
 __attribute__((weak)) void nvn_be_stall_take(char *out, size_t n) { if (n) out[0] = 0; }   // Upload stall breakdown for the long-frame line; strong definition in the Metal backend (nvn_mtl.m), none on Android: empty
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
@@ -4636,6 +4644,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; nvn_be_create_ns(&lns, &pns); nvn_be_pkg_stats(&up, &rup); ub = nvn_be_upload_bytes();
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
             nvn_be_stall_take(r->stl, sizeof r->stl); r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
+            r->aw = g_acq_wait_ns / 1e6; r->aln = g_acq_lnk_ns / 1e6; r->asl = g_acq_sleep_ns / 1e6; r->atk = g_acq_tkt_ns / 1e6; r->afl = g_acq_flip_ns / 1e6;   // 取图等待分腿快照（这一帧的取图发生在上一次呈现之后、到这里之间）
             plns = lns; ppns = pns; pup = up; prup = rup; pub = ub;
             if (r->pso || r->lib || r->up) atomic_store(&g_frame_hitch, 2);   // 档位梯子（runtime/src/qladder.c）：这一帧有首遇现编 / 首传贴图，记到它和下一次上屏
         }
@@ -4646,7 +4655,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         uint64_t sc = atomic_exchange(&g_sub_cpu_ns, 0); g_lf[f % LFN].sw_ms = sw / 1e6; g_lf[f % LFN].sc_ms = sc / 1e6;
         trow(f, "@sub_wall_ms", sw / 1e6); trow(f, "@sub_cpu_ms", sc / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
     } else atomic_store(&g_nvn_ns, 0);
-    g_acq_wait_ns = g_pq_wait_ns = 0;
+    g_acq_wait_ns = g_pq_wait_ns = 0; g_acq_lnk_ns = g_acq_sleep_ns = g_acq_tkt_ns = g_acq_flip_ns = 0;
     if (f >= 8) { double g = nvn_be_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); nvn_gpu_busy_add(&g_gpu_busy, g); uint64_t a, b; if (nvn_be_gpu_span(f - 8, &a, &b) && b / 1e6 > g_gpu_clk_ms) g_gpu_clk_ms = b / 1e6; }   // GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
@@ -4654,8 +4663,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           static double ef = 16.7, eg = 8; int lf = r->fr > 20.0 && r->fr > 1.4 * ef, lg = g > 16.7 && g > 1.3 * eg;
           if (r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
           if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[2048];
-              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; stages %s",
-                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms, r->stl[0] ? r->stl : "-");
+              // 取图等待分腿（12-12 锯齿排查）：wall = 算出的可取用时刻差；tick / sleep / ticket / flip = 各腿实测；rest = 整帧 − 呈现路径 − 四条腿 = 游戏 CPU + 渲染 + 提交（负对照：rest 大 = 卡在帧自己）
+              double rest = r->fr - r->nv - (r->aln + r->asl + r->atk + r->afl); if (rest < 0) rest = 0;
+              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; acquire wall %.1f tick %.1f sleep %.1f ticket %.1f flip %.1f rest %.1f; stages %s",
+                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms,
+                       r->aw, r->aln, r->asl, r->atk, r->afl, rest, r->stl[0] ? r->stl : "-");
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
         uint64_t g0, g1; if (frame_rec() && nvn_be_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
@@ -4675,6 +4687,18 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     nvn_pacer pc = {o->pace};
     uint64_t slot = now;   // 显示链路控了节奏的帧：从这次上屏起显示，节拍跟着它重新起拍（nvn_pace_follow）；否则照旧按节拍器排槽
     if (pace_follow_take(o)) nvn_pace_follow(&pc, now); else slot += nvn_pace(&pc, now, period);
+    {   // S2A_PACE_LEAD=n（12-12 锯齿排查的 A/B 开关）：节拍器槽最多领先真实时间 n 个周期。不封顶时快游戏把槽一路排到真实时间前面
+        //   （实测一款 7 ms 一帧的游戏：每 100 ms 是 5 个快帧 + 1 个 ~64 ms 的停等帧，取图撞在「槽 + 1 周期」的墙上；12-12 四份日志同形），
+        //   停等帧的世界步长跟着实测帧时跳 4 倍 → 每 100 ms 一次大顿。封顶后等得更勤、每次更浅：n=2 → 图循环 ≥ 3 拍 ≈ 60 帧齐步；
+        //   n=1 → 上限 ~90 帧（nvn_pace.h「87 fps」那条注释的来处）。0 / 不设 = 不封顶（原行为）。帧步 / 30 帧档的 period 是 33.3 ms，按比例折算不变
+        static int lead_n = -1;
+        if (lead_n < 0) { const char *e = getenv("S2A_PACE_LEAD"); lead_n = e ? atoi(e) : 0; if (lead_n > 0) LOG("[nvn] S2A_PACE_LEAD=%d：节拍器槽最多领先真实时间 %d 个周期（可取用时刻 = 槽 + 1 周期，随之封顶）", lead_n, lead_n); }
+        if (lead_n > 0 && period) {
+            uint64_t cap = now + (uint64_t)lead_n * period;
+            if (pc.target > cap) pc.target = cap;
+            if (slot > cap) slot = cap;
+        }
+    }
     o->pace = pc.target;
     if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
