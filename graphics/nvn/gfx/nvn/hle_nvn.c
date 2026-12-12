@@ -4478,7 +4478,9 @@ static void fstep_tick(const win_t *o) {
     //   no presented time (no window, dropped by the system, not arrived) leaves it unknown and the start-to-start time counts
     static uint8_t steps[16];
     if (o->presents > 9) {
-        uint64_t pn = o->presents - 8; double a_ = nvn_be_presented_time(pn), b_ = nvn_be_presented_time(pn - 1); int k_ = steps[(pn - 1) % 16];
+        // pn 是本窗口的 presents 序号，不是后端票号：后端票号全进程连续、换局不重起，先经 ptk 换成票号再查（见 nvn_present_ticket.h）
+        uint64_t pn = o->presents - 8, ta = nvn_present_ticket_at(&o->ptk, pn), tb = nvn_present_ticket_at(&o->ptk, pn - 1);
+        double a_ = ta ? nvn_be_presented_time(ta) : 0, b_ = tb ? nvn_be_presented_time(tb) : 0; int k_ = steps[(pn - 1) % 16];
         if (a_ > 0 && b_ > 0 && k_) g_fs.onscreen = (a_ - b_) * 60 > k_ + FSTEP_LATE + g_fs.shown_slack ? 2 : 1;
     }
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
@@ -4516,6 +4518,7 @@ int s2a_frame_hitch_take(void) { int v = atomic_load(&g_frame_hitch); while (v >
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (dm_gfx_session_stopping()) return;
     win_t *o = (win_t *)w; o->presents++; nat_itv_sync(o);
+    nvn_present_ticket_put(&o->ptk, o->presents, 0);   // 先记「这次没有票号」：下面提前返回（收局 / 丢弃）时 8 条之后查到的是未知，而不是 16 条之前那张的票号
     win_clock_fresh(o);   // 读档后没取图先上屏（读档前已取在手里的那张）同样先清，不然节拍器拿旧目标排槽
     if (q) { xq_lock(); nvn_be_xq_flush(q, "a present on it"); pthread_mutex_unlock(&g_sub_mu); }   // 上屏排在这条队列的工作后面：停在跨队列等待上的部分先放行（nvn_xqueue.inc）
     nvn_be_set_present_lower_left(o->present_ll);   // 这扇窗口建时的原点定上屏翻转（见 nvnWindowInitialize）
@@ -4562,7 +4565,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         pthread_mutex_unlock(&g_sub_mu);
     }
     nvn_be_present_target(o->interval, atomic_load(&g_itv_set_ns));   // 游戏此刻申请的交换间隔（只给「分时」分段记账，不改上屏节拍）
-    if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = nvn_be_present(CTX(o->tex[idx]), present_period(o) / 1e9, crop);   // enqueue only, return immediately
+    uint64_t ptk = 0;
+    if (idx >= 0 && idx < o->ntex && idx < 4) ptk = o->ticket[idx] = nvn_be_present(CTX(o->tex[idx]), present_period(o) / 1e9, crop);   // enqueue only, return immediately
+    nvn_present_ticket_put(&o->ptk, o->presents, ptk);   // 记下这次 presents 的后端票号：8 条之后查它的上屏时间（新窗口起序号与票号不再相等）
     if (idx >= 0 && idx < o->ntex) __atomic_store_n(&o->shown, idx + 1, __ATOMIC_RELAXED);   // 屏上换成这张：上一张归还（AcquireTexture 的 #141 报红看它）
     pthread_mutex_lock(&g_flip_mu); acq_lease_release_locked(o, idx); pthread_cond_broadcast(&g_flip_cv); pthread_mutex_unlock(&g_flip_mu);   // 撞上还在屏上那张的取图（#141）等这次呈现翻走；每帧一次锁内广播，无等者时开销可不计
     gfx_leave();
@@ -4674,7 +4679,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
-    if (o->presents > 9) { uint64_t n = o->presents - 8; double a_ = nvn_be_presented_time(n), b_ = nvn_be_presented_time(n - 1);
+    if (o->presents > 9) { uint64_t n = o->presents - 8, tn = nvn_present_ticket_at(&o->ptk, n), tm = nvn_present_ticket_at(&o->ptk, n - 1);
+        double a_ = tn ? nvn_be_presented_time(tn) : 0, b_ = tm ? nvn_be_presented_time(tm) : 0;
         if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", (a_ - b_) * 1e3);
         g_pres_exp[g_presn % TWIN] = g_pres_exp_last = pres_expect_ms(n);
         g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
