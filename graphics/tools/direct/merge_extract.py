@@ -61,8 +61,10 @@ class Pack:
 
     def __getitem__(self, i):
         if not 0 <= i < len(self): raise IndexError(i)
+        n = self.at[i + 1] - self.at[i]
         with open(self.path, 'rb', buffering=0) as f:
-            n = self.at[i + 1] - self.at[i]; d = os.pread(f.fileno(), n, self.at[i])
+            if hasattr(os, 'pread'): d = os.pread(f.fileno(), n, self.at[i])
+            else: f.seek(self.at[i]); d = f.read(n)   # Windows 的 Python 没有 os.pread（12-12 本地出包 Windows 编库 AttributeError、整单红）；按起点 seek 再读，仍是单条记录、不整包读
         if len(d) != n: raise OSError(f'{self.path}：记录 {i} 读到 {len(d)}/{n} 字节就到文件尾')
         return d
 
@@ -185,7 +187,7 @@ def main(a):
         nx_only_rows.append(f'{sk}\t{st}\t{where}\t0\n'); key_map[sk] = nk
     sw.flush()
     with open(os.path.join(sd, 'index.tsv'), 'w', encoding='utf-8', newline='\n') as f: f.write('# 键\t阶段\t首个来源\t变体号\n'); f.writelines(nx_only_rows)
-    with open(os.path.join(out, 'key_map.tsv'), 'w', newline='\n') as f:
+    with open(os.path.join(out, 'key_map.tsv'), 'w', encoding='utf-8', newline='\n') as f:
         f.write('# S2Arm 键\t直连键\n'); f.writelines(f'{a}\t{b}\n' for a, b in sorted(key_map.items()))
     # 答案表：配置档原表照抄，计算着色器缺线程组的按控制段补（配置档已有的字段优先）
     fp = os.path.join(os.path.dirname(os.path.abspath(nxmap)), 'shader_facts.tsv')
@@ -208,7 +210,7 @@ def main(a):
     with open(os.path.join(out, 'union_keys.tsv'), 'w', newline='\n') as f: f.writelines(k + '\n' for k in union)
     st = {'direct': len(nx_keys), 's2arm': len(s2), '交集': len(nx_keys & set(s2)), 's2arm独有': len(only), 'direct独有': len(nx_keys - set(s2)), '并集': len(union),
           '新增行按阶段': dict(sorted(per.items())), '反向补进 S2Arm': len(nx_only_rows), '任务 / 网格不反向补': no_s2a, '计算着色器': len(cs_ctl), '答案表补线程组': filled, '控制段读不出线程组': no_tg, '红': red}
-    json.dump(st, open(os.path.join(out, 'merge.json'), 'w', newline='\n'), ensure_ascii=False, indent=1)
+    json.dump(st, open(os.path.join(out, 'merge.json'), 'w', encoding='utf-8', newline='\n'), ensure_ascii=False, indent=1)
     for r in red: print('【红】' + r)
     for r in yellow[:20]: print('【黄】' + r)
     if len(yellow) > 20: print(f'【黄】……共 {len(yellow)} 支没有字节、跳过')
