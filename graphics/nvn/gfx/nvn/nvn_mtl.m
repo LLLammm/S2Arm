@@ -17790,11 +17790,26 @@ static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level) {
     for (int k = 0; k < 5; k++) if (gmem_uses(pr->sh[k])) return g_fd_why = 12, 0;   // bindless: this draw can read the old content through a pool table handle
     if (!t || t.sampleCount != 1 || t.textureType == MTLTextureType3D) return g_fd_why = 3, 0;
     if ((S.color.blend_en >> i & 1) || ((S.chmask.mask >> (4 * i)) & 0xf) != 0xf || S.ms.a2c || S.poly.mode != NVN_POLYGON_MODE_FILL) return g_fd_why = 4, 0;
-    if (R.rt.depth && ((S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) || S.ds.st)) return g_fd_why = 5, 0;
+    // 深度测试：只有「这一遍在本遍清过深度、清值 1.0、所有顶点都过得了这个清值」时才允许——
+    //   那时被几何覆盖的每个像素都会写颜色，旧内容没人看。模板测试可能按像素否决，一律不放。
+    //   （12-13：原来只要开了深度测试就不省，而这款游戏的每个绘制都开深度测试，所以这条省法一次都没触发。）
+    if (R.rt.depth) {
+        if (S.ds.st) return g_fd_why = 5, 0;
+        if (S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) {
+            if (!R.clear_d || R.cd != 1.0f) return g_fd_why = 5, 0;
+            if (S.ds.df != NVN_DEPTH_FUNC_LESS && S.ds.df != NVN_DEPTH_FUNC_LEQUAL) return g_fd_why = 5, 0;
+        }
+    }
     if (n < 3 || n > 64) return g_fd_why = 6, 0;
     float P[64][4]; int why = attr_read(vs->rf.pos_attr, dw, di, P);
     if (why) return g_fd_why = why, 0;
     if (vs->rf.pos_w1) for (int k = 0; k < n; k++) P[k][3] = 1.0f;   // Position w is the constant 1 (the attribute's .w is not taken)
+    if (R.rt.depth && S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) {   // clear value is 1.0 (checked above): every vertex must pass against it
+        for (int k = 0; k < n; k++) {
+            if (P[k][3] != 1.0f) return g_fd_why = 5, 0;
+            if (!(S.ds.df == NVN_DEPTH_FUNC_LEQUAL ? P[k][2] <= 1.0f : P[k][2] < 1.0f)) return g_fd_why = 5, 0;
+        }
+    }
     int sc[4] = {R.sc.x, R.sc.y, R.sc.w, R.sc.h}; float vp[4] = {S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3]};
     g_fd_why = 11;
     NSUInteger cw, ch; rs_canvas(t, level, &cw, &ch);   // S2Arm internal resolution: the viewport / scissor are canvas units, so is the target here (= the storage when not scaled)
@@ -19542,7 +19557,7 @@ static void fb_report(uint64_t frame) {   // every 300 frames: hits per layer an
         dd0 = g_fb_depth; dr0 = g_fb_depth_reuse; du0 = g_dsnap_unused; sd0 = g_dsnap_st_dw; sc0 = g_dsnap_st_clear; so0 = g_dsnap_st_other; }
     {   static uint64_t pfd, pfd_b;
         uint64_t fd = __atomic_load_n(&g_fd_n, __ATOMIC_RELAXED), fdb = __atomic_load_n(&g_fd_bytes, __ATOMIC_RELAXED);
-        if (fd != pfd) MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
+        MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
                             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)fd, (fdb - pfd_b) / 1048576.0);
         pfd = fd; pfd_b = fdb; }
     {   static uint64_t ev0; MLOG("same-pass feedback sampling up to frame %llu: snapshot pool keeps %.1f MB (cap %u MB), %llu released at the cap since the last report",
