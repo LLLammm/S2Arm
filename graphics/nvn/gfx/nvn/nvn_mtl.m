@@ -272,6 +272,13 @@ static int g_snap_restored;   // 即时存档：本进程是从快照恢复的�
 static int g_snap_newtex_log;   // 即时存档诊断：恢复完成后新建的前若干张贴图逐张记一行
 static int g_allocprof = -1; static uint64_t g_ap_bytes[64], g_ap_fn[8];
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;   // DM_NVN_ALLOCPROF: texture lifecycle counters (see nvn_be_tex_tick)
+// 12-13：提交线程每绘制 35k 条指令（2400 绘制/帧、83–94M 条），不知道花在哪一段。这里按 1/16 采样，
+//   把「开遍 / 编码参数 / 取管线」三段的时间加起来（采样值 ×16 近似整帧），每 300 帧报一行。
+//   DM_NVN_CPUPROF=0 关；采样开销约每帧几十微秒。
+static _Atomic uint64_t g_pr_rp_ns, g_pr_args_ns, g_pr_pso_ns; static _Atomic uint32_t g_pr_tick; static int g_pr_on_r = -1;
+static inline int pr_on(void) { if (g_pr_on_r < 0) { const char *e = getenv("DM_NVN_CPUPROF"); g_pr_on_r = !(e && !strcmp(e, "0")); } return g_pr_on_r; }
+#define PR_T0(k) uint64_t k = (pr_on() && !(atomic_fetch_add(&g_pr_tick, 1) & 15)) ? now_ns() : 0
+#define PR_E(k, acc) do { if (k) atomic_fetch_add(&acc, (now_ns() - (k)) * 16); } while (0)
 #define AP_B uint64_t _ap0 = g_allocprof > 0 ? g_dev.currentAllocatedSize : 0
 #define AP_E(i) do { if (g_allocprof > 0) { uint64_t _n = g_dev.currentAllocatedSize; if (_n > _ap0) g_ap_fn[i] += _n - _ap0; } } while (0)   // Per-frame arenas created so far (4 MiB each; for the memory report)
 static _Atomic int g_last_commit_error;
@@ -9089,7 +9096,7 @@ static int rpa_on(void) { static int v = -1; if (v < 0) { const char *e = getenv
 static void rt_dims(NSUInteger *tw, NSUInteger *th);
 static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target
 static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only);
-static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) { AP_B; id<MTL4RenderCommandEncoder> e = rp_begin_ex_(clear_only); AP_E(1); return e; }
+static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) { AP_B; PR_T0(_t); id<MTL4RenderCommandEncoder> e = rp_begin_ex_(clear_only); PR_E(_t, g_pr_rp_ns); AP_E(1); return e; }
 static void bare_dims(NSUInteger *w, NSUInteger *h);
 // S2Arm first-use skip (after LASRecomp / MeloNX): a draw whose pipeline is being compiled in the background is skipped instead of making the submit thread
 //   wait for it (mhrise 10-26: a fresh install's first run built 111 such pipelines on the submit thread); the draw after it is ready takes it as before. Only where losing it costs
@@ -13769,7 +13776,7 @@ static int pso_err_transient(NSError *e) {
     NSString *d = e.localizedDescription;
     return d && ([d containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"] || [d containsString:@"XPC_ERROR_CONNECTION_INVALID"] || [d containsString:@"interrupted connection"] || [d containsString:@"timed out"]);
 }
-static void *pso_get_ptr(NvProg *pr, MTLRenderPassDescriptor *unused) { AP_B; void *r = pso_get_ptr_(pr, unused); AP_E(2); return r; }
+static void *pso_get_ptr(NvProg *pr, MTLRenderPassDescriptor *unused) { AP_B; PR_T0(_t); void *r = pso_get_ptr_(pr, unused); PR_E(_t, g_pr_pso_ns); AP_E(2); return r; }
 #define pso_get(pr, unused) ((__bridge id<MTLRenderPipelineState>)pso_get_ptr(pr, unused))
 static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs);
 #define pso_get_vs(pr, vs) ((__bridge id<MTLRenderPipelineState>)pso_get_vs_ptr(pr, vs))
@@ -17002,7 +17009,7 @@ static uint64_t drv2_fill(int nvn_stage, int dyn, int tb, int sb, __unsafe_unret
     *out_buf = db; return gpu;
 }
 static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex);
-static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) { if (g_handle_read_failed) return 0; AP_B; int r = encode_args_(en, sh, nvn_stage, metal_vertex); AP_E(3); return r; }
+static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) { if (g_handle_read_failed) return 0; AP_B; PR_T0(_t); int r = encode_args_(en, sh, nvn_stage, metal_vertex); PR_E(_t, g_pr_args_ns); AP_E(3); return r; }
 // Whether binding this stage may copy a uniform buffer on the GPU (the rule cbuf_slot's need_gpu follows, on the binding's range): only then is there something to prepare
 static int args_copies(NvShader *sh, int st) {
     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_CBUF || b->reg >= 16) continue;
@@ -19562,6 +19569,9 @@ static void fb_report(uint64_t frame) {   // every 300 frames: hits per layer an
         dd0 = g_fb_depth; dr0 = g_fb_depth_reuse; du0 = g_dsnap_unused; sd0 = g_dsnap_st_dw; sc0 = g_dsnap_st_clear; so0 = g_dsnap_st_other; }
     {   static uint64_t pfd, pfd_b;
         uint64_t fd = __atomic_load_n(&g_fd_n, __ATOMIC_RELAXED), fdb = __atomic_load_n(&g_fd_bytes, __ATOMIC_RELAXED);
+        { static uint64_t a0, b0, c0; uint64_t a = atomic_load(&g_pr_rp_ns), b = atomic_load(&g_pr_args_ns), c = atomic_load(&g_pr_pso_ns);
+          MLOG("submit cpu split up to frame %llu: pass open %.2f ms, encode args %.2f ms, pso %.2f ms per frame (1/16 sampled)", (unsigned long long)frame,
+               (a - a0) / 1e6 / 300.0, (b - b0) / 1e6 / 300.0, (c - c0) / 1e6 / 300.0); a0 = a; b0 = b; c0 = c; }
         MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
                             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)fd, (fdb - pfd_b) / 1048576.0);
         pfd = fd; pfd_b = fdb; }
