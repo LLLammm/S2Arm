@@ -2392,6 +2392,16 @@ static int gp_active(void) {
         if (g_gp_f0 < 0) return 0; }
     long f = (long)atomic_load(&g_cur_frame); return f >= g_gp_f0 && f <= g_gp_f1;
 }
+// 自动抓一帧的 GPU 账（12-13）：真机上一帧 2600 个绘制、GPU 37 ms，逐 encoder 的时间只有 GPUPROF 量得到，
+//   而玩家机上没有人会去设 DM_NVN_GPUPROF。第一条长帧（>20 ms）之后自动抓下一帧，一个进程只抓一次；
+//   逐 encoder 的 [gpuprof] 行照原样打进日志（300 行左右），诊断时直接看最贵的那几段。
+void nvn_be_gpuprof_arm(uint64_t frame) {
+    static int done;
+    if (done || getenv("DM_NVN_GPUPROF")) return;
+    done = 1;
+    g_gp_f0 = (long)frame + 1; g_gp_f1 = (long)frame + 1;
+    MLOG("[gpuprof] auto-capture armed at frame %llu (first long frame; one frame, per-encoder lines follow)", (unsigned long long)frame + 1);
+}
 static int gp_open(void) {   // may the encoder being made be captured (see DM_NVN_GPUPROF): the first encoder of a new frame closes the capture; a re-armed one starts at the next frame
     uint64_t f = atomic_load(&g_cur_frame); int st = g_gp_state;
     if (st == 1 && f != g_gp_frame) { g_gp_state = 3; return 0; }

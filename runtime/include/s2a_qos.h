@@ -71,7 +71,11 @@ static inline int s2a_qos_ecore_critical(void) {
 }
 // critical 的关键路径豁免名单（见上面 12-12 补记）：游戏主线程、提交线程，以及提交线程同步等的编码 / 影子拷贝 / GPU 完成反馈
 static inline int s2a_qos_ecore_keep(s2a_qos_role r) {
-    return r == S2A_QOS_GAME_MAIN || r == S2A_QOS_SUBMIT || r == S2A_QOS_ENCODE || r == S2A_QOS_UB_COPY || r == S2A_QOS_MTL_FEEDBACK;
+    if (r == S2A_QOS_GAME_MAIN || r == S2A_QOS_SUBMIT || r == S2A_QOS_ENCODE || r == S2A_QOS_UB_COPY || r == S2A_QOS_MTL_FEEDBACK) return 1;
+    // 性能核 >= 4（iPad / Mac）：游戏自己的 worker 线程也留在性能核。12-13 实机（iPad，1080p 重场景，S2A_ECORE=critical）：
+    //   帧 62 ms = GPU 37 + 提交 7 + 游戏 worker ~28，CPU 126% 里 63% 在能效核；worker 在能效核被拖慢，
+    //   帧时间与 GPU 一起把 60 帧顶出去。iPhone 只有 2 个性能核，仍只豁免帧路径那几条，其余落能效核省电。
+    return r == S2A_QOS_GAME_OTHER && s2a_qos_perf_cores() >= 4;
 }
 static inline qos_class_t s2a_qos(s2a_qos_role r) {
     if (s2a_qos_ecore()) return QOS_CLASS_UTILITY;

@@ -4671,7 +4671,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                        r->instr ? r->sc_ms * 1e6 / r->instr : 0, r->instr,
                        r->aw, r->aln, r->asl, r->atk, r->afl, rest, r->stl[0] ? r->stl : "-");
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
-              dm_longframe_note(b); } }
+              dm_longframe_note(b);
+              { extern void nvn_be_gpuprof_arm(uint64_t) __attribute__((weak)); if (nvn_be_gpuprof_arm) nvn_be_gpuprof_arm(r->f); }   // 自动抓一帧 GPU 账（nvn_mtl.m，一个进程一次）
+          } }
         uint64_t g0, g1; if (frame_rec() && nvn_be_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
     // 撑不住就问玩家（runtime/src/qprompt.c）：每帧喂本帧绘制数、在放视频、过场标记（满屏判据结果由宿主侧自己读 mtl_fit_last）
     s2a_qp_frame((uint32_t)(dr - prev_draw), g_vid.on, dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED), atomic_load(&g_game_itv));
