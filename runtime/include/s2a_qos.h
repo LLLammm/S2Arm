@@ -71,15 +71,16 @@ static inline int s2a_qos_ecore_critical(void) {
 }
 // critical 的关键路径豁免名单（见上面 12-12 补记）：游戏主线程、提交线程，以及提交线程同步等的编码 / 影子拷贝 / GPU 完成反馈
 static inline int s2a_qos_ecore_keep(s2a_qos_role r) {
-    if (r == S2A_QOS_GAME_MAIN || r == S2A_QOS_SUBMIT || r == S2A_QOS_ENCODE || r == S2A_QOS_UB_COPY || r == S2A_QOS_MTL_FEEDBACK) return 1;
-    // 游戏自己的 worker 线程也留在性能核（12-13：iPhone19,4 / 1080p 重场景，critical 下 CPU 238–273%，
-    //   只有 5–37% 在性能核；帧 62 ms = GPU 37 + 提交 7 + 游戏 worker ~28）。性能核只有 2 个时
-    //   这些 worker 会和主线程 / 提交线程分时，但 critical 的语义是先保帧率；要省电请用 S2A_ECORE=1。
-    return r == S2A_QOS_GAME_OTHER;
+    // critical = 帧路径留 USER_INTERACTIVE，其余线程落到 USER_INITIATED（不是 UTILITY）：
+    //   USER_INITIATED 在性能核有空时能用上，只是排在帧路径之后；UTILITY 发热时基本只在能效核。
+    //   S2A_ECORE=1 才是「全部 UTILITY、只跑能效核」的省电档，三档语义：
+    //     关 = 默认档位表；critical = 帧路径优先、其余不压帧路径；1 = 全落能效核。
+    //   12-13 iPhone19,4：critical 下游戏 worker 落 UTILITY（能效核），重场景 CPU 238–273% 只有 5–37% 在性能核。
+    return r == S2A_QOS_GAME_MAIN || r == S2A_QOS_SUBMIT || r == S2A_QOS_ENCODE || r == S2A_QOS_UB_COPY || r == S2A_QOS_MTL_FEEDBACK || r == S2A_QOS_PRESENT;
 }
 static inline qos_class_t s2a_qos(s2a_qos_role r) {
     if (s2a_qos_ecore()) return QOS_CLASS_UTILITY;
-    if (s2a_qos_ecore_critical() && !s2a_qos_ecore_keep(r)) return QOS_CLASS_UTILITY;
+    if (s2a_qos_ecore_critical() && !s2a_qos_ecore_keep(r)) return QOS_CLASS_USER_INITIATED;   // critical：帧路径之外降到 USER_INITIATED，不压帧路径
     switch (r) {
     case S2A_QOS_GAME_MAIN: case S2A_QOS_SUBMIT: case S2A_QOS_ENCODE: case S2A_QOS_UB_COPY: case S2A_QOS_PRESENT:
     case S2A_QOS_MTL_FEEDBACK: case S2A_QOS_PREEMPT_WATCHDOG: case S2A_QOS_INPUT:
