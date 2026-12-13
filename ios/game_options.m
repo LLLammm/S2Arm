@@ -184,19 +184,23 @@ char *s2a_shell_game_options_json(const char *game_id) {
         id ad = [d objectForKey:@"S2AAudioDevice"];
         NSString *device = [ad isKindOfClass:NSString.class] && [@[@"builtin", @"headphones", @"external"] containsObject:ad] ? ad : @"auto";
         id vsS = [d objectForKey:@"S2AAudioVsSpeakers"], vsH = [d objectForKey:@"S2AAudioVsHeadphones"];
+        // 动态帧率（S2A_PACE120，12-13；按款存 S2APace120，没拨过 = 开）：120 Hz 屏的 8.33 ms 细格子
+        NSMutableDictionary *pace120 = [@{@"on": @(s2a_ios_pace120_on_in(d)), @"enabled": @YES,
+                                          @"title": S2AL(@"gfx.pace120"), @"note": S2AL(@"game.pace120.note")} mutableCopy];
         return dup_json(@{@"fps": fps, @"fullscreen": full, @"patches": patches, @"cheats": cheats, @"volume": @(volume), @"language": game_language_json(gid, d),
                           @"audio": @{@"device": device, @"vsSpeakers": @([vsS boolValue]), @"vsHeadphones": @([vsH boolValue])},
-                          @"hdrSdrMap": hdrSdrMap});
+                          @"hdrSdrMap": hdrSdrMap, @"pace120": pace120});
     }
 }
 
-// kind = fps / fpspick / fullscreen / patch / cheat / volume / language / audiodevice / audiovs / hdrsdrmap；key = 补丁编号 / 「文件名/条目名」（fps、fullscreen、hdrsdrmap 不看）。返回 1 存成 / 0 没存成
+// kind = fps / fpspick / fullscreen / patch / cheat / volume / language / audiodevice / audiovs / hdrsdrmap / pace120；key = 补丁编号 / 「文件名/条目名」（fps、fullscreen、hdrsdrmap 不看）。返回 1 存成 / 0 没存成
 int s2a_shell_game_option_set(const char *game_id, const char *kind, const char *key, int on) {
     @autoreleasepool {
         if (!gid_ok(game_id) || !kind) return 0;
         NSString *gid = @(game_id), *k = @(kind), *item = key ? @(key) : @"";
         if ([k isEqual:@"fps"]) { s2a_ios_set_fps60_for(gid, on != 0); return 1; }
         if ([k isEqual:@"hdrsdrmap"]) { s2a_ios_set_hdr_sdr_map_for(gid, on != 0); return 1; }   // S4「SDR 转 HDR」（#625 第二阶段 PR-B，评审终稿：只放每款设置页）：按款布尔行，同 fps 行形态；下次起局 settings.m 只落 S2A_HDR_SDR_MAP（不联动 S2A_HDR）
+        if ([k isEqual:@"pace120"]) { s2a_ios_set_pace120_for(gid, on != 0); return 1; }   // 动态帧率（S2A_PACE120）：按款布尔行，下次起局生效
         if ([k isEqual:@"volume"]) { [s2a_ios_settings_defaults_for(gid) setInteger:MAX(0, MIN(100, item.integerValue)) forKey:@"S2AGameVolume"]; return 1; }   // 游戏音量：key = 百分比，on 不看（#1186）
         if ([k isEqual:@"audiodevice"]) {   // 输出设备类型：key = builtin / headphones / external，"auto" = 未选择（删掉这款的值），on 不看（#189 后续，5.1 虚拟环绕第二片）
             if (![item isEqual:@"auto"] && ![item isEqual:@"builtin"] && ![item isEqual:@"headphones"] && ![item isEqual:@"external"]) return 0;

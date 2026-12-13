@@ -1072,6 +1072,23 @@ static void ixc_prewarm(void); static void tensor_sq_prewarm(void);   // Switch 
 //   补帧开着也起显示链——进程内重启 / 切游戏后补帧任务与显示链同时取画布，CAMetalLayerInvalidOperation 闪退，#ee56e7 / #1155 的另一条入口）。
 //   0 = 出图线程自己取画布、1 = 60 Hz 显示链、2 = 高刷显示链
 static int g_link_base = 1;   // 不算补帧时的出图方式（环境 DM_PRESENT_LINK，缺省 1）：补帧这局 / 这一帧不补时回到它（fi_link_follow、fi_off）
+// 动态档（S2A_PACE120，缺省开；12-13 维护者「不要只有 60 / 30」）：屏幕是 120 Hz 时把默认的 60 Hz 显示链升到 120 Hz 的
+//   8.33 ms 细格子——60 帧满跑每帧仍占 2 拍，掉到 40 帧占 3 拍（40）、30 帧占 4 拍（30），不再只有 60 / 30 两档。
+//   玩家在设置里关（S2A_PACE120=0）或显式写了 DM_PRESENT_LINK 时不动；补帧这局显示链不建，但关补帧时回到细格子。
+//   更细的格子更耗电（120 Hz 合成器），设置里给的是同一个开关。
+static int g_link_pinned;   // DM_PRESENT_LINK 显式写过（玩家 / 帧率补丁指定的档位）：动态档不动它
+static int g_link_grid = -1;   // 动态档算过没有：1 = 这一局用 120 Hz 细格子（每局开头 present_link_from_env 重算，进程内重启也跟上）
+static int link_grid(void) {
+    if (g_link_grid < 0) {
+        const char *e = getenv("S2A_PACE120");
+        g_link_grid = (!(e && !strcmp(e, "0")) && nvn_be_display_hz() >= 120) ? 1 : 0;
+    }
+    return g_link_grid;
+}
+static int link_base_eff(void) {
+    if (g_link_base != 1 || g_link_pinned || !link_grid()) return g_link_base;
+    return 2;
+}
 // Metal 性能浮层开着没有、从哪认出来的（NULL = 没开）：见 present_link_from_env 里 #1523 那段
 static const char *metal_hud_source(void) {
     const char *e = getenv("MTL_HUD_ENABLED"); if (e && !strcmp(e, "1")) return "环境变量 MTL_HUD_ENABLED";
@@ -1082,7 +1099,7 @@ static const char *metal_hud_source(void) {
 static int present_link_from_env(void) {
     const char *link = getenv("DM_PRESENT_LINK");
     int v = link ? atoi(link) : 1; if (v < 0 || v > 2) v = 1;
-    g_link_base = v;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
+    g_link_base = v; g_link_pinned = link != NULL; g_link_grid = -1;   // 每局开头按当时的窗口 / 设置重算细格子   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
     // 出图补帧走出图线程自己取画布，一开始就不建显示链接。例外：社区帧率补丁已要了 120 Hz 显示链（DM_PRESENT_LINK=2，runtime/src/cpatch.c fps_link）——
     //   补丁开着时补帧每帧让路（fi_wanted），走原出图路径；这里再清成 0，原路径就没有显示链、只能按固定 60 Hz 出，120 档被锁在 60
     //   （11-15 iPhone 实机一款 120 帧补丁的游戏局内：补帧开 60.0 帧、DM_PRESENT_FI=0 120.0 帧）
@@ -25126,6 +25143,9 @@ static void link_sync(double period) {   // Called every frame by the game's pre
     // after a loading screen. Preserve the native-30 stability gate and pins.
     // The requested range is a hint; actual iOS callbacks still need measuring.
     int candidate = want;
+    // 动态档（S2A_PACE120）：60 帧档的游戏在 120 Hz 屏上用 8.33 ms 细格子（见 link_base_eff）；
+    //   游戏自己要 30 / 上限 30 时仍用 30 Hz 链路（省电，且 30 帧在 30 Hz 链上本来就均匀）
+    if (want == 1 && nvn_be_fps_target() == 60) { want = link_base_eff(); candidate = want; }
     if (want && fps_override() == 30) want = candidate = 3;
     else if (want) {
         if (fps_override() < 0 && fabs(period * 20 - 1) < 1e-6) candidate = 4;

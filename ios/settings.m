@@ -75,7 +75,8 @@ NSArray *s2a_ios_per_game_keys(void) {
              @"S2AMouseOff",     // 改键页「使用鼠标 / 触控板」关掉（#2072）：按款存，同键位一起设为所有游戏的默认
              @"S2AEcoreMode",    // 能效核模式（小核运行）：按款存，三态——没存 / "0" = 关；"1" = 小核（导出 S2A_ECORE=1 + S2A_AUDIO_SCHED=utility）；
                                 //   "critical" = 小核＋关键路径豁免（只导 S2A_ECORE=critical，音频落电源档缺省）；旧布尔 YES 按 "1" 读（s2a_ios_ecore_mode_in）；下次启动生效
-             @"S2AHdrSdrMap"];    // S4「SDR 转 HDR」按款开关（#625 第二阶段 PR-B，评审终稿：只放游戏库每款设置页）：按款存（缺省关 = 字节级回现状，起局只转玩家明确拨过的开 1 / 关 0——不联动 S2A_HDR）
+             @"S2AHdrSdrMap",    // S4「SDR 转 HDR」按款开关（#625 第二阶段 PR-B，评审终稿：只放游戏库每款设置页）：按款存（缺省关 = 字节级回现状，起局只转玩家明确拨过的开 1 / 关 0——不联动 S2A_HDR）
+             @"S2APace120"];     // 动态帧率（S2A_PACE120，12-13）：120 Hz 屏的 8.33 ms 细格子，按款存，没拨过 = 开
 }
 NSArray<NSString *> *s2a_ios_game_languages(void) {
     return @[@"system", @"SimplifiedChinese", @"TraditionalChinese", @"AmericanEnglish", @"BritishEnglish", @"Japanese", @"Korean", @"French", @"CanadianFrench", @"German",
@@ -252,6 +253,11 @@ BOOL s2a_ios_hdr_sdr_map_on_for(NSString *gid) { return [s2a_ios_settings_defaul
 void s2a_ios_set_hdr_sdr_map_for(NSString *gid, BOOL on) { [s2a_ios_settings_defaults_for(gid) setBool:on forKey:@"S2AHdrSdrMap"]; }
 BOOL s2a_ios_hdr_sdr_map_on(void) { return s2a_ios_hdr_sdr_map_on_for(current_gid()); }
 void s2a_ios_set_hdr_sdr_map(BOOL on) { s2a_ios_set_hdr_sdr_map_for(current_gid(), on); }
+// 动态帧率（S2A_PACE120，12-13；按款存 S2APace120）：120 Hz 屏的 8.33 ms 细格子。没拨过 = 开（与引擎缺省一致），
+//   关 = 回到 60 Hz 链路的 60 / 30 两档（更省电）。起局在 s2a_ios_apply_graphics_settings 落 S2A_PACE120
+BOOL s2a_ios_pace120_on_in(NSUserDefaults *defaults) { return [defaults objectForKey:@"S2APace120"] ? [defaults boolForKey:@"S2APace120"] : YES; }
+BOOL s2a_ios_pace120_on_for(NSString *gid) { return s2a_ios_pace120_on_in(s2a_ios_settings_defaults_for(gid)); }
+void s2a_ios_set_pace120_for(NSString *gid, BOOL on) { [s2a_ios_settings_defaults_for(gid) setBool:on forKey:@"S2APace120"]; }
 // 补帧开关（按游戏存，S2AFrameInterp；没设过 = 开）：有社区帧率补丁时补帧自己让路（runtime/src/fps.c s2a_fps_source），开关不用管
 // 补帧开不开（11-15 维护者：帧率解锁一个开关——有社区帧率补丁用补丁，没有就用补帧）：帧率解锁明确关（S2AFps60 = NO）= 回游戏原帧率，补帧也关；
 //   没选过 / 开着 = 补帧照今天缺省开（补丁开着时补帧每帧让路，nvn_present_fi.inc fi_wanted）。旧的单独「补帧」开关（S2AFrameInterp）关过的照旧关
@@ -595,6 +601,12 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
             apply_environment("S2A_HDR_SDR_MAP", pick);
             fprintf(stderr, "[S2A 画面设置] S2A_HDR_SDR_MAP=%s（本款设置：SDR 转 HDR——技术细节见 docs/画面设置.md）\n", pick.UTF8String);
         }
+    }
+    // 动态帧率（S2A_PACE120，12-13；按款存 S2APace120）：没拨过 = 开，照缺省写 1（日志里看得到这一局用的是哪一种格子）
+    if (!getenv("S2A_PACE120")) {
+        BOOL on = s2a_ios_pace120_on_in(defaults);
+        apply_environment("S2A_PACE120", on ? @"1" : @"0");
+        fprintf(stderr, "[S2A 画面设置] S2A_PACE120=%s（本款设置：动态帧率 120 Hz 细格子%s）\n", on ? "1" : "0", on ? "" : "——关：回到 60 Hz 的 60 / 30 两档");
     }
     // 开发浮层 / Metal 性能浮层：建视图之前 app.m prepareGameView 已先调 s2a_ios_apply_overlay_settings 落环境变量，
     //   这里再调一次兜底（host_run 起局、建 Metal 设备之前）；启动环境显式给的优先（#153）。

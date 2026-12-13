@@ -120,6 +120,7 @@
 "settings.fullscreen.patchNote" = "コミュニティ全画面パッチ";
 "game.fps.note" = "ゲームが対応している場合は 60 FPS で動作し、維持できない場合は元に戻ります。次回のゲーム起動時に有効になります";
 "game.hdrSdrMap.note" = "通常の映像を明るくして HDR 見た目にします。HDR 対応画面が必要です。映像内の白い文字も明るくなります。次回のゲーム起動時に有効になります。すべてのゲームで通常映像として明るくします。ゲーム本体の HDR を使いたい場合はこの項目をオフにしてください";
+"game.pace120.note" = "120 Hz の画面では、60 fps に届かないフレームも 8.33 ms のグリッドに載ります（40 fps は 3 ティックで 40 fps のまま、30 fps に落ちません）。消費電力と発熱が増えるので、気になる場合はオフにしてください";
 "game.fullscreen.note" = "このデバイスの画面のアスペクト比で画面を埋めます。画像が引き伸ばされる場合は 16:9 に戻ります。次回のゲーム起動時に有効になります";
 "vpad.a11y.locked" = "ロック中";
 "vpad.a11y.selected" = "選択済み";
@@ -424,6 +425,7 @@
 "gfx.filter.fsr.noDirect" = "FSR も利用できません。";
 "gfx.hdrUpscaleBypass.note" = "HDR オン（S2A_HDR）の場合、HDR ウィンドウ（RGB10A2 PQ コード値）ではアンチエイリアス、スケーリングフィルター（MetalFX / FSR）、フレーム補間をバイパスします——8 ビットの知覚的スケーリングは PQ コード値に適合しないためです（製品上の制限）。SDR ウィンドウには影響しません。";
 "gfx.hdrSdrMap" = "SDR から HDR へ";
+"gfx.pace120" = "動的フレームレート（120 Hz グリッド）";
 "gfx.filter.nearest" = "2D ゲーム向け";
 "gfx.fpsLimit" = "フレームレート上限";
 "gfx.fpsLimit.none" = "無制限";

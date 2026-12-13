@@ -88,7 +88,7 @@ static void fi_rate_hint(int active_120) { (void)active_120; }
 static void fi_link_follow(int fi) {
     if (!fi) fi_rate_hint(0);
     if (g_dm_present_link == 2) return;
-    int want = fi ? 0 : g_link_base;
+    int want = fi ? 0 : g_link_base;   // 补帧关掉时回到基础链路（120 Hz 屏的细格子由 nvn_mtl.m link_sync 升级，不写进这里，免得和帧率补丁要的 2 混淆）
     if (g_dm_present_link != want) { MLOG("present frame interpolation: display link %s", want ? "back on (not interpolating)" : "off (interpolating)"); g_dm_present_link = want; }
 }
 static int fi_wanted_now(void);

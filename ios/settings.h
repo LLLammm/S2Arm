@@ -29,6 +29,10 @@ BOOL s2a_ios_hdr_sdr_map_on(void);
 void s2a_ios_set_hdr_sdr_map(BOOL on);
 BOOL s2a_ios_hdr_sdr_map_on_for(NSString *gid);
 void s2a_ios_set_hdr_sdr_map_for(NSString *gid, BOOL on);
+// 动态帧率（S2A_PACE120，12-13；按款存 S2APace120，没拨过 = 开）：120 Hz 屏的 8.33 ms 细格子
+BOOL s2a_ios_pace120_on_in(NSUserDefaults *defaults);
+BOOL s2a_ios_pace120_on_for(NSString *gid);
+void s2a_ios_set_pace120_for(NSString *gid, BOOL on);
 // 满屏（自适应）此刻生效没有：*on = 实际开关；返回 1 = 包内清单判这款满屏坏、改不动（如实显示关、置灰），0 = 可改
 int s2a_ios_fullscreen_state(NSString *gid, BOOL *on);
 void s2a_ios_set_fullscreen(NSString *gid, BOOL on);

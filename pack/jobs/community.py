@@ -712,7 +712,13 @@ def launch_env(c, gid, existing=None):
     #   （runtime/src/gdefaults.c s2a_game_defaults_apply，未设才写）。原先只写和全局缺省不同的值：玩家明确选回「标准 / 1× / 不限 / 自动」时不写，
     #   这一项会被这款的逐款缺省盖掉，玩家的选择不算数
     if "fpsPick" in s:
-        env["S2A_FPS_PICK"] = str(s["fpsPick"])   # "0" = 自动（宿主 cpatch.c fps_pick：0 按屏幕挑）
+        env["S2A_FPS_PICK"] = str(s["fpsPick"])
+    # 动态帧率（S2A_PACE120，12-13 维护者「不要只有 60 / 30」）：120 Hz 屏的 8.33 ms 细格子，缺省开。
+    #   只转玩家的选择——关写 0、开写 1；没选过不写（宿主缺省开）
+    if s.get("pace120") is False:
+        env["S2A_PACE120"] = "0"
+    elif s.get("pace120") is True:
+        env["S2A_PACE120"] = "1"   # "0" = 自动（宿主 cpatch.c fps_pick：0 按屏幕挑）
     # 满屏（11-13 合并「宽屏」与「宽屏强制启用」，同 iPhone settings.m）：明确开 = 没验证过也铺满（画面被拉伸会自动退回 16:9）；明确关 = 16:9；
     #   没选过 = 清单 widen 1 或包里有我方验过的自适应满屏补丁才开。有自适应满屏补丁的款由补丁铺满（下面写进 S2A_CPATCH_ON，S2Arm 满屏让开）；
     #   清单原因「强信号」= 判过坏，一律不开
