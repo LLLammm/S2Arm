@@ -189,7 +189,16 @@ def tools_now():
             t["spirv-cross"] = "missing (no spvc_inproc.release in this App)"
     else:
         sc = shutil.which("spirv-cross") or ""  # 不调 which 命令：Windows 没有（#1100 W6）
-        t["spirv-cross"] = spirv_cross_identity(sc)  # its release version (see spirv_cross_identity)
+        if not sc and os.name == 'nt':
+            # Windows 出包机没有 Homebrew 的 spirv-cross：直连库按仓库源码编进程内库 / 命令行（spvc_inproc.cli_path），源码就是链锁记的那一版（vulkan-sdk 标签），
+            #   与锁里那一行同口径。此前这里只认 PATH，Windows 上恒 missing → 更新这款在「出库前核工具 / 链号」照停（12-12 18:20 玩家机）
+            try:
+                sys.path.insert(0, HERE); import spvc_inproc
+                t["spirv-cross"] = spvc_inproc.release()
+            except (ImportError, OSError):
+                t["spirv-cross"] = spirv_cross_identity(sc)
+        else:
+            t["spirv-cross"] = spirv_cross_identity(sc)  # its release version (see spirv_cross_identity)
     # Windows（#1100 W6）：没有 xcrun，读苹果官方 Metal Developer Tools for Windows 的 metal.exe（同 Build.cs Metal.WinBin：S2A_METAL_BIN，缺省 Program Files 下）；
     #   版本与锁（Mac 的 Xcode）不同时由 own_compilers 打 note 放行，与换 Xcode 同一口径（维护者 11-03 #788：编译器版本只 note、不进链号）
     if phone:

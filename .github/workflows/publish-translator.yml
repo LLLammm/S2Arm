@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# 重编随仓预编的翻译器（translator/dmsh_xlate_bin），在 Mac 上出与门禁同环境的那一份。
+# 用法：Actions 页手动 Run workflow → 下载 dmsh-xlate-bin 产物 → 覆盖 translator/dmsh_xlate_bin，
+#   再在本地跑 translator/dmsh_chain.py --update-lock，把 .source_sha / dll 指纹与锁文件同一笔提交。
+# 为什么不在玩家机 / Windows 上编：直连库「出库前核工具 / 链号」比的是翻译器自报的源码指纹与仓库源码，
+#   源码一动（如 compat/tree/src/Ryujinx.Common 下的文件）就必须用同一棵树重编，否则更新这款照停。
+name: publish-translator
+on:
+  workflow_dispatch:
+  # 分支上也能跑：workflow_dispatch 只有在默认分支有这份文件时才注册，这里让「改这份文件」自己触发一次
+  push:
+    paths:
+      - '.github/workflows/publish-translator.yml'
+permissions:
+  contents: read
+jobs:
+  xlate:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          global-json-file: compat/tree/global.json
+
+      - name: 编翻译器（与 publish.sh 同参数 + 去掉机器路径）
+        run: |
+          set -eux
+          dotnet --version
+          dotnet publish translator/dmsh_xlate/dmsh_xlate.csproj \
+            -c Release --self-contained false -m:2 -nodeReuse:false \
+            -p:UseSharedCompilation=false -p:NuGetAudit=false \
+            -p:ContinuousIntegrationBuild=true \
+            -p:PathMap="$PWD=/s2arm" \
+            -p:EnableSourceLink=false -p:EnableSourceControlManagerQueries=false \
+            -o translator/dmsh_xlate_bin
+          # 源码指纹戳：dmsh_chain.py tools_now 优先读它（App 出包作业里没有 .NET 运行时）
+          dotnet translator/dmsh_xlate_bin/dmsh_xlate.dll --source-sha > translator/dmsh_xlate_bin/.source_sha
+          cat translator/dmsh_xlate_bin/.source_sha
+          python3 translator/dmsh_chain.py --xfp
+          python3 - <<'PY'
+          import sys; sys.path.insert(0, 'translator')
+          import dmsh_chain as d
+          print('in-repo xlate source sha:', d.xlate_source_sha())
+          print('embedded:', open('translator/dmsh_xlate_bin/.source_sha').read().strip())
+          PY
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: dmsh-xlate-bin
+          path: translator/dmsh_xlate_bin
+          if-no-files-found: error
