@@ -2393,16 +2393,19 @@ static int gp_active(void) {
     long f = (long)atomic_load(&g_cur_frame); return f >= g_gp_f0 && f <= g_gp_f1;
 }
 // 自动抓一帧的 GPU 账（12-13）：真机上一帧 2600 个绘制、GPU 37 ms，逐 encoder 的时间只有 GPUPROF 量得到，
-//   而玩家机上没有人会去设 DM_NVN_GPUPROF。第一条长帧（>20 ms）之后自动抓下一帧，一个进程只抓一次；
+//   而玩家机上没有人会去设 DM_NVN_GPUPROF。上屏计数每 1800 帧叫一次（长帧也叫，去重），一局最多两次；
+//   每步都自报（armed / capture started / done），抓不到下一轮自动重来，不再静默失败。
 //   逐 encoder 的 [gpuprof] 行照原样打进日志（300 行左右），诊断时直接看最贵的那几段。
+static _Atomic int g_gp_auto_done, g_gp_auto_armed;   // 自动抓帧：报过几次 / 有一帧正在等
 void nvn_be_gpuprof_arm(uint64_t frame) {
-    static int done;
-    (void)frame;   // 调用点在长帧行里，给的是 8 帧前（GPU 时间晚 8 帧到）的帧号：按它抓会抓到已经过去的帧
-    if (done || getenv("DM_NVN_GPUPROF")) return;
-    done = 1;
-    long f = (long)atomic_load(&g_cur_frame) + 1;   // 下一帧
+    (void)frame;   // 调用点给的是长帧行里的旧帧号或上屏计数：抓帧号一律按当前帧算
+    if (getenv("DM_NVN_GPUPROF")) return;
+    if (atomic_load(&g_gp_auto_done) >= 2) return;
+    if (atomic_load(&g_gp_auto_armed) && (long)atomic_load(&g_cur_frame) > g_gp_f1 + 4) atomic_store(&g_gp_auto_armed, 0);   // 上一帧没抓成：重来
+    if (atomic_exchange(&g_gp_auto_armed, 1)) return;
+    long f = (long)atomic_load(&g_cur_frame) + 1;
     g_gp_f0 = f; g_gp_f1 = f;
-    MLOG("[gpuprof] auto-capture armed at frame %ld (next frame after the first long one; per-encoder lines follow)", f);
+    MLOG("[gpuprof] auto-capture armed at frame %ld (%d/2)", f, atomic_load(&g_gp_auto_done) + 1);
 }
 static int gp_open(void) {   // may the encoder being made be captured (see DM_NVN_GPUPROF): the first encoder of a new frame closes the capture; a re-armed one starts at the next frame
     uint64_t f = atomic_load(&g_cur_frame); int st = g_gp_state;
@@ -2452,7 +2455,7 @@ static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right 
     if (g_m3 || !gp_active() || !gp_open()) return;
     if (!g_gp_heap) { NSError *er = nil;
         g_gp_heap = ts_heap_new(GP_MAX, &er); if (!g_gp_heap) { MLOG("【红】 GPUPROF: no counter heap: %s", er.description.UTF8String); g_gp_f0 = -1; return; } }
-    if (!g_gp_state) { g_gp_state = 1; g_gp_n = 0; g_gp_drop = 0; g_gp_frame = atomic_load(&g_cur_frame); [g_gp_heap invalidateCounterRange:NSMakeRange(0, GP_MAX)]; }
+    if (!g_gp_state) { g_gp_state = 1; g_gp_n = 0; g_gp_drop = 0; g_gp_frame = atomic_load(&g_cur_frame); MLOG("[gpuprof] capture started at frame %llu", (unsigned long long)g_gp_frame); [g_gp_heap invalidateCounterRange:NSMakeRange(0, GP_MAX)]; }
     if (2 * g_gp_n + 2 > GP_MAX) { g_gp_drop++; return; }
     g_gp_lab[g_gp_n] = gp_lab_make(kind, d); g_gp_cur = g_gp_n; g_gp_enc = e;
     ts_write(e, kind, MTLRenderStageVertex, g_gp_heap, 2 * g_gp_n);
@@ -2495,6 +2498,8 @@ static void gp_report(int n, int dropped, gp_lab *lab, uint64_t frame) {   // th
     // 11-05 金刚：一帧 4000 多个编码器，只记得下前 GP_MAX / 2 个，报告曾被当成整帧读。记满时明说截断：之后的编码器没记，以上合计 / 跨度只是前段
     if (dropped) MLOG("【黄】 [gpuprof] frame %llu TRUNCATED: %d more encoders after the first %d were not recorded (limit %d per frame = the largest timestamp heap); the totals and span above cover only the frame's start", (unsigned long long)frame, dropped, n, GP_MAX / 2);
     free(lab); atomic_store(&g_gp_rearm_frame, atomic_load(&g_cur_frame)); atomic_store(&g_gp_state, 0);
+    if (!getenv("DM_NVN_GPUPROF")) { atomic_store(&g_gp_auto_armed, 0); int k = atomic_fetch_add(&g_gp_auto_done, 1) + 1;
+        MLOG("[gpuprof] auto-capture %d/2 done (frame %llu, %d encoders, dropped %d)", k, (unsigned long long)frame, n, dropped); }
 }
 // Render pass descriptors: MTL4RenderPassDescriptor on Metal 4, MTLRenderPassDescriptor on Metal 3. The replay writes them through the Metal 4 type and uses only what both classes have
 // with the same names and meanings (attachments, target size and layers, raster sample count, visibility buffer)

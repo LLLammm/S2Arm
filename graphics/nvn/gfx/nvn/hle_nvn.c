@@ -4526,6 +4526,7 @@ int s2a_frame_hitch_take(void) { int v = atomic_load(&g_frame_hitch); while (v >
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (dm_gfx_session_stopping()) return;
     win_t *o = (win_t *)w; o->presents++; nat_itv_sync(o);
+    { extern void nvn_be_gpuprof_arm(uint64_t) __attribute__((weak)); if (nvn_be_gpuprof_arm && o->presents % 1800 == 900) nvn_be_gpuprof_arm(o->presents); }   // 自动抓一帧 GPU 账（每局两次，不看长帧）
     nvn_present_ticket_put(&o->ptk, o->presents, 0);   // 先记「这次没有票号」：下面提前返回（收局 / 丢弃）时 8 条之后查到的是未知，而不是 16 条之前那张的票号
     win_clock_fresh(o);   // 读档后没取图先上屏（读档前已取在手里的那张）同样先清，不然节拍器拿旧目标排槽
     if (q) { xq_lock(); nvn_be_xq_flush(q, "a present on it"); pthread_mutex_unlock(&g_sub_mu); }   // 上屏排在这条队列的工作后面：停在跨队列等待上的部分先放行（nvn_xqueue.inc）
