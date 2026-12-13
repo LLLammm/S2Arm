@@ -273,9 +273,10 @@ static int g_snap_newtex_log;   // 即时存档诊断：恢复完成后新建的
 static int g_allocprof = -1; static uint64_t g_ap_bytes[64], g_ap_fn[8];
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;   // DM_NVN_ALLOCPROF: texture lifecycle counters (see nvn_be_tex_tick)
 // 12-13：提交线程每绘制 35k 条指令（2400 绘制/帧、83–94M 条），不知道花在哪一段。这里按 1/16 采样，
-//   把「开遍 / 编码参数 / 取管线」三段的时间加起来（采样值 ×16 近似整帧），每 300 帧报一行。
+//   把「开遍 / 编码参数 / 取管线 / 绘制调用」四段的时间加起来（采样值 ×16 近似整帧），每 300 帧报一行；
+//   余下的就是状态回放与其它 op。
 //   DM_NVN_CPUPROF=0 关；采样开销约每帧几十微秒。
-static _Atomic uint64_t g_pr_rp_ns, g_pr_args_ns, g_pr_pso_ns; static _Atomic uint32_t g_pr_tick; static int g_pr_on_r = -1;
+static _Atomic uint64_t g_pr_rp_ns, g_pr_args_ns, g_pr_pso_ns, g_pr_draw_ns; static _Atomic uint32_t g_pr_tick; static int g_pr_on_r = -1;
 static inline int pr_on(void) { if (g_pr_on_r < 0) { const char *e = getenv("DM_NVN_CPUPROF"); g_pr_on_r = !(e && !strcmp(e, "0")); } return g_pr_on_r; }
 #define PR_T0(k) uint64_t k = (pr_on() && !(atomic_fetch_add(&g_pr_tick, 1) & 15)) ? now_ns() : 0
 #define PR_E(k, acc) do { if (k) atomic_fetch_add(&acc, (now_ns() - (k)) * 16); } while (0)
@@ -2591,31 +2592,31 @@ static inline void enc_r_half_mask(id e, uint16_t mask) {
 }
 static void udc_encode(void);   // every draw encode: the unwritten-attachment ledger (see udc_note_draw)
 // Draws and dispatches: on Metal 3 the argument tables go first (m3_bind_draw / m3_bind_dispatch), and index / indirect buffers given by GPU address become a buffer and offset (m3_buf_at)
-static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { if (g_handle_read_failed) return; udc_encode(); if (g_m3) m3_bind_draw(e); [e drawPrimitives:p vertexStart:v vertexCount:n]; }
-static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (g_handle_read_failed) return; udc_encode(); if (g_m3) m3_bind_draw(e); [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
+static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { if (g_handle_read_failed) return; udc_encode(); if (g_m3) m3_bind_draw(e); PR_T0(_t); [e drawPrimitives:p vertexStart:v vertexCount:n]; PR_E(_t, g_pr_draw_ns); }
+static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (g_handle_read_failed) return; udc_encode(); if (g_m3) m3_bind_draw(e); PR_T0(_t); [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; PR_E(_t, g_pr_draw_ns); }
 static inline void enc_r_draw_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, uint64_t gpu) {
     if (g_handle_read_failed) return;
-    udc_encode(); if (!g_m3) { [e drawPrimitives:p indirectBuffer:gpu]; return; }
+    udc_encode(); if (!g_m3) { PR_T0(_t); [e drawPrimitives:p indirectBuffer:gpu]; PR_E(_t, g_pr_draw_ns); return; }
     NSUInteger o; id<MTLBuffer> b; m3_bind_draw(e); if (!m3_buf_at(gpu, &b, &o)) return;
-    [(id<MTLRenderCommandEncoder>)e drawPrimitives:p indirectBuffer:b indirectBufferOffset:o];
+    { PR_T0(_t); [(id<MTLRenderCommandEncoder>)e drawPrimitives:p indirectBuffer:b indirectBufferOffset:o]; PR_E(_t, g_pr_draw_ns); }
 }
 static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) {
     if (g_handle_read_failed) return;
-    udc_encode(); if (!g_m3) { [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; return; }
+    udc_encode(); if (!g_m3) { PR_T0(_t); [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; PR_E(_t, g_pr_draw_ns); return; }
     NSUInteger o; id<MTLBuffer> b; m3_bind_draw(e); if (!m3_buf_at(gpu, &b, &o)) return;
-    [(id<MTLRenderCommandEncoder>)e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:i baseVertex:bv baseInstance:bi];
+    { PR_T0(_t); [(id<MTLRenderCommandEncoder>)e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:i baseVertex:bv baseInstance:bi]; PR_E(_t, g_pr_draw_ns); }
 }
 static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) {
     if (g_handle_read_failed) return;
-    udc_encode(); if (!g_m3) { [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; return; }
+    udc_encode(); if (!g_m3) { PR_T0(_t); [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; PR_E(_t, g_pr_draw_ns); return; }
     NSUInteger o, io; id<MTLBuffer> b, ib; m3_bind_draw(e); if (!m3_buf_at(gpu, &b, &o) || !m3_buf_at(ind, &ib, &io)) return;
-    [(id<MTLRenderCommandEncoder>)e drawIndexedPrimitives:p indexType:t indexBuffer:b indexBufferOffset:o indirectBuffer:ib indirectBufferOffset:io];
+    { PR_T0(_t); [(id<MTLRenderCommandEncoder>)e drawIndexedPrimitives:p indexType:t indexBuffer:b indexBufferOffset:o indirectBuffer:ib indirectBufferOffset:io]; PR_E(_t, g_pr_draw_ns); }
 }
 // NVN2 task / mesh draws (nvn_geometry.inc mtk_encode): groups object threadgroups (mesh ones without a task shader); Metal 3 takes the indirect arguments as buffer + offset
 static inline void enc_r_mesh(id e, NSUInteger groups, NSUInteger ot, NSUInteger mt) {
     if (g_handle_read_failed) return;
     udc_encode(); if (g_m3) m3_bind_mesh(e);
-    [e drawMeshThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(ot, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(mt, 1, 1)];
+    { PR_T0(_t); [e drawMeshThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(ot, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(mt, 1, 1)]; PR_E(_t, g_pr_draw_ns); }
 }
 static inline void enc_r_mesh_indirect(id e, uint64_t ind, NSUInteger ot, NSUInteger mt) {
     if (g_handle_read_failed) return;
@@ -19569,9 +19570,10 @@ static void fb_report(uint64_t frame) {   // every 300 frames: hits per layer an
         dd0 = g_fb_depth; dr0 = g_fb_depth_reuse; du0 = g_dsnap_unused; sd0 = g_dsnap_st_dw; sc0 = g_dsnap_st_clear; so0 = g_dsnap_st_other; }
     {   static uint64_t pfd, pfd_b;
         uint64_t fd = __atomic_load_n(&g_fd_n, __ATOMIC_RELAXED), fdb = __atomic_load_n(&g_fd_bytes, __ATOMIC_RELAXED);
-        { static uint64_t a0, b0, c0; uint64_t a = atomic_load(&g_pr_rp_ns), b = atomic_load(&g_pr_args_ns), c = atomic_load(&g_pr_pso_ns);
-          MLOG("submit cpu split up to frame %llu: pass open %.2f ms, encode args %.2f ms, pso %.2f ms per frame (1/16 sampled)", (unsigned long long)frame,
-               (a - a0) / 1e6 / 300.0, (b - b0) / 1e6 / 300.0, (c - c0) / 1e6 / 300.0); a0 = a; b0 = b; c0 = c; }
+        { static uint64_t a0, b0, c0, d0; uint64_t a = atomic_load(&g_pr_rp_ns), b = atomic_load(&g_pr_args_ns), c = atomic_load(&g_pr_pso_ns);
+          uint64_t d = atomic_load(&g_pr_draw_ns);
+          MLOG("submit cpu split up to frame %llu: pass open %.2f ms, encode args %.2f ms, pso %.2f ms, draw call %.2f ms per frame (1/16 sampled; the rest is state replay / other ops)", (unsigned long long)frame,
+               (a - a0) / 1e6 / 300.0, (b - b0) / 1e6 / 300.0, (c - c0) / 1e6 / 300.0, (d - d0) / 1e6 / 300.0); a0 = a; b0 = b; c0 = c; d0 = d; }
         MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
                             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)fd, (fdb - pfd_b) / 1048576.0);
         pfd = fd; pfd_b = fdb; }
