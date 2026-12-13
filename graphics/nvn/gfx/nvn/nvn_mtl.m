@@ -18048,7 +18048,10 @@ static const p_set_rt *set_rt_op(const uint8_t *op, p_set_rt *t) { op_hdr h; mem
 //   so the next SET_RT can take the same-target continuation; any op that is not pure state (unb_keeps) lands it first, and a pass ending for any other reason applies it (rp_end);
 //   ② rt_same compares views by the fields their flags set (the rest and _rsv hold whatever the game left in its stack slot) and ignores trailing empty colour slots.
 //   Off: exactly as before (memcmp of whole views, slot counts compared as recorded)
-static int unb_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UNBIND_DEFER"); v = e && atoi(e) > 0; MLOG("pass continuity across redundant unbinds: %s (DM_NVN_UNBIND_DEFER)", v ? "on" : "off"); } return v; }
+// 12-13：默认开（原来只有 DM_NVN_UNBIND_DEFER=1 才开）。这一款一帧 112 个 pass、61 个 load-all store-all，
+//   正是这里说的「先解绑、再把同一组目标绑回来」的 UE 式写法；关掉时每个这样的序列都多一趟附件的
+//   load + store。DM_NVN_UNBIND_DEFER=0 回到旧行为（A/B 或画面不对时）。
+static int unb_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UNBIND_DEFER"); v = !(e && !strcmp(e, "0")); MLOG("pass continuity across redundant unbinds: %s (DM_NVN_UNBIND_DEFER=0 turns it off)", v ? "on" : "off"); } return v; }
 static int view_same(const view_t *x, const view_t *y) {
     if (x->set_levels != y->set_levels || x->set_layers != y->set_layers || x->set_format != y->set_format || x->set_target != y->set_target || x->set_swizzle != y->set_swizzle || x->set_dsmode != y->set_dsmode) return 0;
     if (x->set_levels && (x->base_level != y->base_level || x->nlevels != y->nlevels)) return 0;
