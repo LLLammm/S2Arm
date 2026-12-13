@@ -939,7 +939,12 @@ static void guest_thread_init(thr_t *t) {
 // 游戏线程的调度档：性能核 ≥ 4（Mac）一律 USER_INTERACTIVE；性能核 < 4（iPhone 2 个）除主线程外降 USER_INITIATED，排在显卡 / 渲染关键线程之后
 // （旧库 10-19 测试设备1 动森 xctrace 实测依据，见旧库 hle_thread.c guest_qos）
 #if defined(__APPLE__)
-static int perf_cores(void) { return s2a_qos_perf_cores(); }   // 判法在 s2a_qos.h（与 S2A_QOS_GAME_OTHER 同一份）
+static int perf_cores(void) {   // 判法在 s2a_qos.h（与 S2A_QOS_GAME_OTHER 同一份）
+    static int logged; int n = s2a_qos_perf_cores();
+    if (!logged) { logged = 1; const char *e = getenv("S2A_ECORE");
+        LOG("[s2a] 性能核 %d 个，S2A_ECORE=%s：游戏 worker 线程 QoS %#x（0x21=USER_INTERACTIVE 性能核 / 0x19=USER_INITIATED / 0x11=UTILITY 能效核）", n, e ? e : "未设", s2a_qos(S2A_QOS_GAME_OTHER)); }
+    return n;
+}
 // 核掩码只给 Switch 系统核（3 号，Horizon 留给系统 / 后台）的线程映射成 UTILITY（帧率能耗线 8a-3 建议：调度器优先放能效核）
 // 游戏主线程 QoS（S2A_GAME_MAIN_QOS=interactive|initiated|utility，缺省 interactive）：能耗对照用（10-20 测试设备2 动森整机录像主线程 98% 在性能核；
 // 同包交替量瓦数 / 帧率，帧率能耗线 S2A_GPU_QOS 同口径）
