@@ -44,7 +44,7 @@ int main(void) { @autoreleasepool {
             pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = owns; g_pq_done = 0; pthread_mutex_unlock(&g_pq_mu);
             fi_inflight_add(1);   // 同 fi_frame：派任务前记一笔在途
             fi_crop cr = {0};
-            fi_job(f, l, nil, cr, NO, 0, 1, 1.0 / 30, 7, 0, 1);   // good = 0：不补中间帧，直接走上真帧那段
+            fi_job(f, l, nil, cr, NO, 0, 1, 1.0 / 30, 7, 0, 1, 0);   // good = 0：不补中间帧，直接走上真帧那段
             pthread_mutex_lock(&g_pq_mu); int inflight = g_fi_inflight; uint64_t done = g_pq_done; pthread_mutex_unlock(&g_pq_mu);
             if (owns) CHECK(l.takes == 0 && done >= 7 && inflight == 0, "① 图层已归显示链：补帧任务不取画布（nextDrawable %d 次）、票记完成（%llu）、在途回 0（%d）", l.takes, (unsigned long long)done, inflight);
             else CHECK(l.takes >= 1 && inflight == 0, "② 图层没归显示链：照常取画布（nextDrawable %d 次）、在途回 0（%d）", l.takes, inflight);

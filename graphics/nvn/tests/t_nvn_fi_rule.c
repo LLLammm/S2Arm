@@ -62,59 +62,77 @@ int main(void) {
         }
         n += m;
     }
-    // 实测节拍（dm_fi_rate_eff，12-13）：声明 60 帧档、实测稳定整数拍时按实测周期判档（这款游戏声明间隔 1、重场景稳定 30 帧 → 补）
+    // 实测掉拍（dm_fi_heavy_*，12-13）：声明 60 帧档、重场景一半帧掉到 2 拍（本机实测 p50 16.7 / p95 30–50）时，
+    //   按实测间隔补掉拍的那几帧；1 拍的帧照旧不补，轻场景一帧不碰
     {
-        static const struct { const char *name; double decl, gap; int frames, want_k; } r[] = {
-            {"声明 60 帧档、稳定 33.3 ms（每 2 拍）→ 认 2 拍，按 33.3 ms 判档（补）", 1.0 / 60, 1.0 / 30, 6, 2},
-            {"声明 60 帧档、稳定 50 ms（每 3 拍）→ 认 3 拍（20 帧档，补）", 1.0 / 60, 0.050, 6, 3},
-            {"声明 60 帧档、稳定 16.7 ms（跑满）→ 1 拍（不补）", 1.0 / 60, 1.0 / 60, 6, 1},
-            {"声明 60 帧档、25 ms（40 帧，不在整数拍上）→ 1 拍（不补，与旧行为一致）", 1.0 / 60, 0.025, 8, 1},
-            {"声明 60 帧档、1.76 倍（29.3 ms）→ 2 拍", 1.0 / 60, 1.0 / 60 * 1.76, 6, 2},
-            {"声明 60 帧档、1.74 倍（29.0 ms）→ 1 拍", 1.0 / 60, 1.0 / 60 * 1.74, 6, 1},
-            {"声明 30 帧档、实测 66.7 ms（15 帧）→ 仍按 30 帧档（实测只用于 60 帧档）", 1.0 / 30, 1.0 / 15, 6, 1},
-        };
-        int nr = (int)(sizeof r / sizeof *r);
-        for (int i = 0; i < nr; i++) {
-            dm_fi_rate_t st = {0}; double eff = 0;
-            for (int f = 0; f < r[i].frames; f++) eff = dm_fi_rate_eff(&st, r[i].decl, r[i].gap);
-            int want = (int)(r[i].decl * r[i].want_k * 1e6 + 0.5);
-            int got = (int)(eff * 1e6 + 0.5);
-            printf("%s %s：期望 %d us → 真结果 %d us（%u 拍）\n", got == want ? "PASS" : "FAIL", r[i].name, want, got, st.k);
-            bad += got != want || st.k != (uint32_t)r[i].want_k;
-        }
-        n += nr;
-        // 40 帧抖动与 2 拍稳定之间：1 拍与 2 拍交替（16.7 / 33.3）不认 2 拍（EMA ≈ 25 ms，只有稳定掉档才补）
-        dm_fi_rate_t st = {0}; double eff = 0;
-        for (int f = 0; f < 40; f++) eff = dm_fi_rate_eff(&st, 1.0 / 60, (f & 1) ? 1.0 / 30 : 1.0 / 60);
-        int ok = st.k == 1 && dm_fi_should_interp(eff, 1.0 / 30) == 0;
-        printf("%s 1 拍与 2 拍交替（锯齿）→ 不认 2 拍、不补：真结果 %u 拍 / 判 %d\n", ok ? "PASS" : "FAIL", st.k, dm_fi_should_interp(eff, 1.0 / 30));
+        // 稳定 2 拍：进入重场景补帧，掉拍帧按 33.3 ms 补
+        dm_fi_heavy_t h = {0}; int on = 0;
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 30);
+        int ok = on && dm_fi_heavy_allow(1.0 / 60, 1.0 / 30, on) && (int)(dm_fi_heavy_period(1.0 / 60, 1.0 / 30) * 1e6 + 0.5) == 33333;
+        printf("%s 稳定 33.3 ms（每 2 拍）→ 进重场景、按 33.3 ms 补：真结果 on=%d 判 %d\n", ok ? "PASS" : "FAIL", on, dm_fi_heavy_allow(1.0 / 60, 1.0 / 30, on));
         bad += !ok; n++;
-        // 已认 2 拍、游戏刚回到 60 帧的那几帧（k 还没回落）：按 1 拍来的帧不补，按 2 拍来的帧照补
-        {
-            int early = dm_fi_should_interp_rate(1.0 / 30, 1.0 / 60, 2);   // 16.7 ms 的帧配 33.3 ms 的周期：不补
-            int full = dm_fi_should_interp_rate(1.0 / 30, 1.0 / 30, 2);
-            int k1 = dm_fi_should_interp_rate(1.0 / 60, 1.0 / 60, 1);      // k = 1：60 帧档照旧不补
-            ok = early == 0 && full == 1 && k1 == 0;
-            printf("%s k=2 时按 1 拍来的帧不补 / 按 2 拍来的帧补 / k=1 的 60 帧档不补：真结果 %d / %d / %d\n", ok ? "PASS" : "FAIL", early, full, k1);
-            bad += !ok; n++;
-        }
-        // 稳定 2 拍后回到 60 帧：几帧内退回 1 拍（迟滞 1.45 倍，EMA 约 5 帧）
-        st = (dm_fi_rate_t){0}; for (int f = 0; f < 20; f++) eff = dm_fi_rate_eff(&st, 1.0 / 60, 1.0 / 30);
-        int k2 = (int)st.k;
-        for (int f = 0; f < 10; f++) eff = dm_fi_rate_eff(&st, 1.0 / 60, 1.0 / 60);
-        ok = k2 == 2 && st.k == 1 && (int)(eff * 1e6 + 0.5) == (int)(1e6 / 60 + 0.5);
-        printf("%s 稳定 2 拍后回到 60 帧 → 退回 1 拍（16.7 ms）：阵前 %d 拍 → 真结果 %u 拍 / %d us\n", ok ? "PASS" : "FAIL", k2, st.k, (int)(eff * 1e6 + 0.5));
+        // 1 拍与 2 拍交替（锯齿）：进重场景，但只补 2 拍那几帧，1 拍的照旧不补
+        h = (dm_fi_heavy_t){0}; on = 0;
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, (f & 1) ? 1.0 / 30 : 1.0 / 60);
+        int a1 = dm_fi_heavy_allow(1.0 / 60, 1.0 / 30, on), a2 = dm_fi_heavy_allow(1.0 / 60, 1.0 / 60, on);
+        ok = on && a1 == 1 && a2 == 0;
+        printf("%s 1 拍 / 2 拍交替（锯齿）→ 进重场景、只补掉拍帧：真结果 on=%d 判 2 拍 %d / 1 拍 %d\n", ok ? "PASS" : "FAIL", on, a1, a2);
         bad += !ok; n++;
-        // 断流（切后台 / 刚打开补帧）540 ms：从 1 拍重新起算，不拿停走前的老读数补
-        st = (dm_fi_rate_t){0}; for (int f = 0; f < 20; f++) eff = dm_fi_rate_eff(&st, 1.0 / 60, 1.0 / 30);
-        eff = dm_fi_rate_eff(&st, 1.0 / 60, 0.540);
-        ok = st.k == 1 && (int)(eff * 1e6 + 0.5) == (int)(1e6 / 60 + 0.5);
-        printf("%s 断流 540 ms → 从 1 拍重算：真结果 %u 拍 / %d us\n", ok ? "PASS" : "FAIL", st.k, (int)(eff * 1e6 + 0.5));
+        // 一直跑满 60 帧：不进重场景（一帧也不缩拷）
+        h = (dm_fi_heavy_t){0}; on = 0;
+        for (int f = 0; f < 120; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 60);
+        ok = !on && h.late_ema == 0;
+        printf("%s 一直 16.7 ms（60 帧跑满）→ 不进重场景：真结果 on=%d late=%.2f\n", ok ? "PASS" : "FAIL", on, h.late_ema);
         bad += !ok; n++;
-        // 第一帧（gap 0）→ 1 拍，不补
-        st = (dm_fi_rate_t){0}; eff = dm_fi_rate_eff(&st, 1.0 / 60, 0);
-        ok = st.k == 1 && dm_fi_should_interp(eff, 0) == 0;
-        printf("%s 第一帧（gap 0）→ 1 拍、不补：真结果 %u 拍\n", ok ? "PASS" : "FAIL", st.k);
+        // 偶发掉拍（20 帧里 1 帧 33.3，约 5%）：不进重场景，不为它白付缩拷成本
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 20; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, f == 7 ? 1.0 / 30 : 1.0 / 60);
+        ok = !on;
+        printf("%s 20 帧里掉 1 帧（5%%）→ 不进重场景：真结果 on=%d late=%.2f\n", ok ? "PASS" : "FAIL", on, h.late_ema);
+        bad += !ok; n++;
+        // 40 帧（25 ms，1.5 倍）不算掉拍：45 / 40 帧的抖动按原样放过
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 120; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 0.025);
+        int al = dm_fi_heavy_allow(1.0 / 60, 0.025, 1);
+        ok = !on && al == 0;
+        printf("%s 稳定 25 ms（40 帧）→ 不算掉拍、不补：真结果 on=%d allow=%d\n", ok ? "PASS" : "FAIL", on, al);
+        bad += !ok; n++;
+        // 稳定 3 拍（50 ms）→ 进重场景，按实测 50 ms 补
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 0.050);
+        ok = on && dm_fi_heavy_allow(1.0 / 60, 0.050, on) && (int)(dm_fi_heavy_period(1.0 / 60, 0.050) * 1e6 + 0.5) == 50000;
+        printf("%s 稳定 50 ms（每 3 拍）→ 按 50 ms 补：真结果 on=%d eff=%d us\n", ok ? "PASS" : "FAIL", on, (int)(dm_fi_heavy_period(1.0 / 60, 0.050) * 1e6 + 0.5));
+        bad += !ok; n++;
+        // 超过 4 拍（70 ms）：不补（卡顿 / 加载），周期夹到 4 拍
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 60 * 5);
+        ok = on && dm_fi_heavy_allow(1.0 / 60, 1.0 / 60 * 5, on) == 0 && (int)(dm_fi_heavy_period(1.0 / 60, 1.0 / 60 * 5) * 1e6 + 0.5) == 66667;
+        printf("%s 80 ms（5 拍）→ 不补、周期夹到 4 拍：真结果 on=%d allow=%d eff=%d us\n", ok ? "PASS" : "FAIL", on,
+               dm_fi_heavy_allow(1.0 / 60, 1.0 / 60 * 5, on), (int)(dm_fi_heavy_period(1.0 / 60, 1.0 / 60 * 5) * 1e6 + 0.5));
+        bad += !ok; n++;
+        // 断流（切后台 / 刚打开补帧）540 ms（> 6 拍）→ 清零，不拿停走前的老读数补
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 30);
+        on = dm_fi_heavy_step(&h, 1.0 / 60, 0.540);
+        ok = !on && h.late_ema == 0;
+        printf("%s 断流 540 ms → 清零、不补：真结果 on=%d late=%.2f\n", ok ? "PASS" : "FAIL", on, h.late_ema);
+        bad += !ok; n++;
+        // 重场景回到 60 帧：迟滞后退出（EMA 从 ~0.5 降到 <0.10，约 30 帧）
+        h = (dm_fi_heavy_t){0};
+        for (int f = 0; f < 40; f++) on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 30);
+        int was = on, frames = 0;
+        while (on && frames < 200) { on = dm_fi_heavy_step(&h, 1.0 / 60, 1.0 / 60); frames++; }
+        ok = was && !on && frames > 10 && frames < 120;
+        printf("%s 回到 60 帧 → 约 %d 帧后退出重场景（迟滞）：真结果 on=%d\n", ok ? "PASS" : "FAIL", frames, on);
+        bad += !ok; n++;
+        // 第一帧（gap 0）→ 不进重场景
+        h = (dm_fi_heavy_t){0}; on = dm_fi_heavy_step(&h, 1.0 / 60, 0);
+        ok = !on && !dm_fi_heavy_allow(1.0 / 60, 0, 1);
+        printf("%s 第一帧（gap 0）→ 不补：真结果 on=%d\n", ok ? "PASS" : "FAIL", on);
+        bad += !ok; n++;
+        // 45 帧档（22.2 ms）等低档不走重场景：fi_frame 只对声明 60 帧档调用；这里核一下门槛函数本身
+        ok = dm_fi_tier(1.0 / 30) && !dm_fi_tier(1.0 / 60);
+        printf("%s 档位划分：30 帧档算补帧档、60 帧档不算：真结果 %d / %d\n", ok ? "PASS" : "FAIL", dm_fi_tier(1.0 / 30), dm_fi_tier(1.0 / 60));
         bad += !ok; n++;
     }
     if (bad) { printf("✗ t_nvn_fi_rule：%d 项里 %d 项不符\n", n, bad); return 1; }

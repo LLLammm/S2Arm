@@ -27,7 +27,7 @@ API_AVAILABLE(macos(26.0), ios(26.0))
     dispatch_semaphore_t slot_free[3];
     uint64_t last_seq, last_pair_seq, jobs;
     uint64_t made, shown_mid, declined, last_in_ns, made_win0;   // declined：按规则不补的帧（60 帧档 / 跑不满），原图直接上屏
-    dm_fi_rate_t rate; double eff_period, decl_period; uint32_t prev_k; uint64_t rate_switches;   // 实测节拍（dm_fi_rate_eff）：声明 60 帧档、实测稳定整数拍时按实测周期补；eff_period 当前有效周期 / decl_period 游戏声明周期 / prev_k 上一帧的整数拍，rate_switches 变化次数（日志最多 8 行）
+    dm_fi_heavy_t heavy; double eff_period, decl_period; uint8_t heavy_prev; uint64_t heavy_switches;   // 实测掉拍（dm_fi_heavy_*）：声明 60 帧档、重场景掉拍时按实测间隔补；eff_period 这一帧的有效周期 / decl_period 游戏声明周期 / heavy_prev 上一帧是否在重场景补帧，heavy_switches 进出次数（日志最多 8 行）
     int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema;   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
     uint64_t unpaired, skipped_gpu, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;
     dm_fi_pace_t pace;
@@ -413,10 +413,10 @@ static int fi_commit(NvPresentFI *f, int s, id<CAMetalDrawable> dr, int (^enc)(i
 }
 static void fi_ticket_done(uint64_t ticket) { pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }
 // 出图线程上的一帧（游戏原图 src 已在上屏队列里画好）：good = 这一帧写进输入图并可能插值（0 = 只上真帧，回退 / 单测用）；allow = 规则允许补这一帧；
-//   period = 有效周期（fi_frame 的实测节拍：声明档，或声明 60 帧档稳定掉到 2 / 3 拍时的实测整数拍）。
+//   period = 有效周期（fi_frame 的实测掉拍：声明档，或声明 60 帧档重场景里这一帧的实测间隔）；heavy = 重场景补帧（每帧缩拷保历史，掉拍帧才跑 MetalFX + 上补出的帧）。
 //   槽 1：缩拷进输入图 k → 1/4 亮度 →（与上一帧成对时）块匹配 + MetalFX 插值 → 补出的帧画进画布；槽 2：真帧画进第二张画布。两槽连着提交到上屏队列，CPU 不等 GPU
 API_AVAILABLE(macos(26.0), ios(26.0))
-static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_crop cr, BOOL flip, int k, uint64_t seq, double period, uint64_t ticket, int good, int allow) { @autoreleasepool {
+static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_crop cr, BOOL flip, int k, uint64_t seq, double period, uint64_t ticket, int good, int allow, int heavy) { @autoreleasepool {
     const int *crop = cr.has ? cr.c : NULL;
     static int novt = -1; if (novt < 0) novt = getenv("DM_PRESENT_FI_NOVT") != NULL;   // 拆账用：不调 MetalFX，中间那一帧直接用上一帧
     int dup = fi_dup();   // 拆账用：每个游戏帧原图上屏两次
@@ -425,7 +425,13 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
     if (!mine) { static _Atomic int said; if (!atomic_fetch_add(&said, 1)) MLOG("present frame interpolation: the display link owns the layer; this frame takes no drawable (frame %llu dropped, no two presenters)", (unsigned long long)seq);
                  f->last_seq = UINT64_MAX; fi_ticket_done(ticket); fi_inflight_add(-1); return; }
     int tier_ok = dm_fi_tier(period);
-    int act = (!good || f->over_budget) ? DM_FI_ACT_SKIP : (seq == 0 ? (tier_ok ? DM_FI_ACT_CAPTURE : DM_FI_ACT_SKIP) : dm_fi_pace_step(&f->pace, tier_ok, allow));
+    // 重场景补帧（heavy）：每帧缩拷进输入图（下一帧配对要用），真掉拍的那一帧才跑 MetalFX + 上补出的帧。
+    //   不走 dm_fi_pace_step 的「连续迟到就暂停」：重场景里本来就一半帧掉拍，暂停会断掉历史、等于永远补不上
+    int act;
+    if (!good) act = DM_FI_ACT_SKIP;
+    else if (heavy) act = allow ? DM_FI_ACT_INTERP : (f->over_budget ? DM_FI_ACT_CAPTURE : DM_FI_ACT_PRIME);   // 超预算只缩拷，留着下一次配对
+    else if (f->over_budget) act = DM_FI_ACT_SKIP;
+    else act = seq == 0 ? (tier_ok ? DM_FI_ACT_CAPTURE : DM_FI_ACT_SKIP) : dm_fi_pace_step(&f->pace, tier_ok, allow);
     int cont = good && seq > 0 && f->last_seq == seq - 1;   // 上一帧也写进了输入图（k ^ 1）
     int pair = cont && act == DM_FI_ACT_INTERP;
     // 孤立单帧来晚（consec_declined == 1）仍编码插值保持历史连续（对齐 t_fi_link ⑤ 第 3 遍）；连续 >=2 帧跑不满或超 GPU 预算则跳过整段槽 1 省下 5 ms GPU 与发热，
@@ -499,11 +505,11 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
     } else fi_ticket_done(ticket);
     if (++f->jobs % 300 == 0) {
         pthread_mutex_lock(&g_pq_mu); uint64_t gn = f->gpu_n, cuts = f->cuts; double gsum = f->gpu_sum, gmax = f->gpu_max; f->gpu_n = 0; f->gpu_sum = f->gpu_max = 0; pthread_mutex_unlock(&g_pq_mu);
-        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (below the interpolating tier for its cadence, or the frame is late; of them over the GPU budget %llu, %llu switches; GPU skipped %llu), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
-             "the rule judged a %.2f ms cadence (the game declares %.2f ms, %llu changes); "
+        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (below the interpolating tier, or on time inside a heavy scene; %llu of them over the GPU budget, %llu switches; GPU skipped %llu), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
+             "the rule judged a %.2f ms cadence (the game declares %.2f ms; heavy mode %s, %.0f%% of recent frames late, %llu switches); "
              "GPU per interpolation (copy + motion + MetalFX + present, on the present queue) mean %.2f ms, max %.2f ms over %llu; on screen (system reported) interpolated %llu, game frames %llu",
              (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, (unsigned long long)f->skipped_gpu, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
-             f->eff_period * 1e3, f->decl_period * 1e3, (unsigned long long)f->rate_switches,
+             f->eff_period * 1e3, f->decl_period * 1e3, f->heavy.on ? "on" : "off", f->heavy.late_ema * 100, (unsigned long long)f->heavy_switches,
              gn ? gsum / (double)gn : 0, gmax, (unsigned long long)gn, (unsigned long long)atomic_load(&g_fi_on_mid), (unsigned long long)atomic_load(&g_fi_on_real));
     }
     fi_inflight_add(-1);   // 两张画布都交完（或没取到）：显示链可以挂了
@@ -529,20 +535,24 @@ static int fi_frame(id<MTLTexture> src, const int crop[4], CAMetalLayer *layer, 
     NSUInteger cw = crop && (crop[2] || crop[3]) ? (NSUInteger)crop[2] : src.width, ch = crop && (crop[2] || crop[3]) ? (NSUInteger)crop[3] : src.height;
     NvPresentFI *f = fi_get(layer, cw, ch); if (!f) return -1;
     uint64_t now = FI_NOW_NS(); double gap = f->last_in_ns ? (now - f->last_in_ns) / 1e9 : 0; f->last_in_ns = now;
-    // 实测节拍（nvn_fi_rule.h dm_fi_rate_eff）：声明 60 帧档、实测稳定每 2 / 3 拍交一帧时按实测周期补（这款游戏的档位）。DM_PRESENT_FI_RATE=0 回到只看声明档（A/B 用）
+    // 实测掉拍（nvn_fi_rule.h dm_fi_heavy_*）：声明 60 帧档、重场景里一半帧掉到 2 拍时按实测间隔补，把 60/30 锯齿补回均匀一拍。
+    //   只在重场景（最近约 16 帧里 >= 25% 掉拍）里、并且这一帧真晚了才补；轻场景一帧也不碰。DM_PRESENT_FI_RATE=0 回到只看声明档（A/B 用）
     static int rate_on = -1; if (rate_on < 0) { const char *e = getenv("DM_PRESENT_FI_RATE"); rate_on = !(e && !strcmp(e, "0"));
-        if (!rate_on) MLOG("present frame interpolation: measured cadence off (DM_PRESENT_FI_RATE=0), the declared swap interval decides the tier"); }
-    double eff = rate_on ? dm_fi_rate_eff(&f->rate, period, gap) : period;
-    f->decl_period = period; f->eff_period = eff;
-    uint32_t k = rate_on ? f->rate.k : 1;
-    if (k != f->prev_k) {   // 实测档位变了才报一行（最多 8 行）：声明 60 帧档的游戏掉到 2 拍时从这一行看得到补帧为什么开始
-        if (f->prev_k && ++f->rate_switches <= 8)
-            MLOG("present frame interpolation: measured cadence %u x %.2f ms = %.2f ms (the game declares %.2f ms): %s%s", k, period * 1e3, eff * 1e3, period * 1e3,
-                 k > 1 ? "the game is really delivering one frame per that many of its own periods, interpolating at that cadence" : "back to the declared cadence",
-                 f->rate_switches == 8 ? "; further switches only counted in the report" : "");
-        f->prev_k = k;
+        if (!rate_on) MLOG("present frame interpolation: measured late-frame mode off (DM_PRESENT_FI_RATE=0), the declared swap interval decides alone"); }
+    int heavy = 0; double eff = period;
+    if (rate_on && !dm_fi_tier(period)) {   // 只对声明 60 帧档；45 / 40 / 30 / 20 帧档原规则不动
+        heavy = dm_fi_heavy_step(&f->heavy, period, gap);
+        if (heavy) eff = dm_fi_heavy_period(period, gap);   // 补出帧的 deltaTime 与真帧间隔都用实测间隔
     }
-    int allow = dm_fi_should_interp_rate(eff, gap, k);   // 有效节拍（声明档，或声明 60 帧档时的实测整数拍）+ 这一帧是否跑满（k > 1 时还要求它真的按这一整数拍交）
+    f->decl_period = period; f->eff_period = eff;
+    if ((uint8_t)heavy != f->heavy_prev) {   // 进出重场景补帧各报一行（最多 8 行）：看得到补帧为什么开始 / 停了
+        if ((f->heavy_prev || heavy) && ++f->heavy_switches <= 8)
+            MLOG("present frame interpolation: %s (the game declares %.2f ms, %.0f%% of recent frames late, judged cadence %.2f ms)%s",
+                 heavy ? "heavy scene: filling the dropped beats at their measured cadence" : "back to a light scene: 60 fps-tier frames pass through untouched",
+                 period * 1e3, f->heavy.late_ema * 100, eff * 1e3, f->heavy_switches == 8 ? "; further switches only counted in the report" : "");
+        f->heavy_prev = (uint8_t)heavy;
+    }
+    int allow = heavy ? dm_fi_heavy_allow(period, gap, 1) : dm_fi_should_interp(period, gap);   // 重场景：真掉拍才补；其它：原来的「跑满就补」
     if (dm_fi_tier(eff)) {   // GPU 预算：游戏画面 + 一次插值装不进有效周期就不补（dm_fi_budget_ok）
         pthread_mutex_lock(&g_pq_mu); double fims = f->gpu_ema; pthread_mutex_unlock(&g_pq_mu);
         double gms = fi_game_gpu_ms();
@@ -557,6 +567,6 @@ static int fi_frame(id<MTLTexture> src, const int crop[4], CAMetalLayer *layer, 
     uint64_t seq = f->n++; BOOL flip = present_ll() != 0;   // the presented window's origin (nvn_mtl.m g_present_ll)
     fi_crop cr = {0}; if (crop) { cr.has = 1; memcpy(cr.c, crop, sizeof cr.c); }
     fi_inflight_add(1);   // 出图线程还在 g_classic_busy 里：显示链此刻挂不上
-    fi_job(f, layer, src, cr, flip, (int)(seq & 1), seq, eff, ticket, 1, allow);   // 传有效周期：deltaTime / 补出帧与真帧的间隔 / GPU 预算同一口径
+    fi_job(f, layer, src, cr, flip, (int)(seq & 1), seq, eff, ticket, 1, allow, heavy);   // 传有效周期与重场景标记：deltaTime / 补出帧与真帧的间隔 / GPU 预算同一口径
     return 1;
 }

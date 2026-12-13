@@ -1,7 +1,7 @@
 // 出图补帧的逐帧判定（nvn_present_fi.inc 用，单测 graphics/nvn/tests/t_nvn_fi_rule.c）。
-// 只给游戏自己按 30 帧档（交换间隔 2）或更低档推进、并且这一帧跑满了自己节拍的帧补到显示刷新率；游戏声明 60 帧档（交换间隔 1）的一律不补：
-//   60 帧档实际跑不满（掉到 30–40）时补出来是更顺滑的慢动作，游戏节拍是错的。档位默认只看游戏声明的节拍（交换间隔折成的出图周期）；
-//   唯一的例外是「声明 60 帧档、实测稳定按整数个自己的节拍交帧」（dm_fi_rate_eff，12-13 加），那时按实测的整数倍当有效节拍判档；
+// 只给游戏自己按 30 帧档（交换间隔 2）或更低档推进、并且这一帧跑满了自己节拍的帧补到显示刷新率；游戏声明 60 帧档（交换间隔 1）的默认不补：
+//   60 帧档跑满时补出来是多余的（60 → 120 只多烧 GPU），所以 1 拍的帧原图直接上屏。
+//   唯一的例外是重场景掉拍（12-13 加，dm_fi_heavy_*）：这一帧真的晚了一拍以上时，按实测间隔补一帧，把 60/30 的锯齿补回均匀一拍；
 //   「跑满」看这一帧与上一帧游戏交帧的间隔是否在声明周期的 1.25 倍以内，跑不满的那一帧原图直接上屏、不补
 // declared_period：游戏声明的出图节拍（秒，hle_nvn.c present_period：交换间隔 × 刷新周期）；gap：这一帧与上一帧游戏交帧的间隔（秒，第一帧给 0）
 #pragma once
@@ -13,39 +13,33 @@ static inline int dm_fi_should_interp(double declared_period, double gap) {
     return gap > 0 && gap <= declared_period * 1.25;
 }
 
-// 实测节拍（12-13 iPhone 实机，引擎 3d8384321，两局）：补帧开着时每 300 帧的报告全是 interpolated 2 / declined 296，挡在「60 帧档一律不补」上。
-//   声明交换间隔 1、实际长期只按整数个自己的节拍交帧的游戏（不少游戏的引擎内部锁 30 / 20，交换间隔照样声明 1）在这条规则下永远补不了，
-//   玩家局中开关补帧也看不到任何变化。这里按实测交帧间隔认档：稳定落在声明节拍的整数倍（2 / 3 拍）时，把 k × 声明节拍当有效周期
-//   （deltaTime / 补出帧与真帧的间隔 / GPU 预算同一口径）。
-//   只认「稳定」整数拍：声明 60 帧档、多数帧仍是 1 拍、偶发 2 拍的重场景（本机两局实测就是这种：p50 16.7 ms、p95 25–50 ms）判 1 拍 → 不补，
-//   与旧行为逐字一致（「60 帧档跑不满补出来是慢动作」那条理由仍然生效）。只对声明 60 帧档生效：其它档位（45 / 40 / 30 / 20）本来就在补帧档里，原规则不变。
-// 稳定性：间隔取 EMA（每次 0.2，约 5 帧）；上 2 拍门槛 1.75 倍、回落 1.45 倍，上 3 拍 2.7、回落 2.45（迟滞）。
-//   1 拍与 2 拍交替（16.7 / 33.3，EMA ≈ 25 ms）判 1 拍 → 不补；只有稳定掉到 2 拍才补。
-//   断流（切后台、刚打开补帧、HDR 旁路若干帧）超过 6 倍声明节拍 → 从 1 拍重新起算，不拿停走前的老读数补。
-typedef struct { uint32_t k; double ema; } dm_fi_rate_t;
-static inline double dm_fi_rate_step(dm_fi_rate_t *r, double declared_period, double gap) {
-    if (declared_period <= 0) { r->k = 1; r->ema = 0; return declared_period; }
-    if (!r->k) r->k = 1;
-    if (gap <= 0 || gap > declared_period * 6) { r->k = 1; r->ema = 0; return declared_period; }
-    r->ema = r->ema > 0 ? r->ema * 0.8 + gap * 0.2 : gap;
-    double ratio = r->ema / declared_period;
-    if (r->k == 3 && ratio < 2.45) r->k = 2;
-    else if (r->k >= 2 && ratio < 1.45) r->k = 1;
-    else if (ratio >= 2.7) r->k = 3;
-    else if (ratio >= 1.75) r->k = 2;
-    if (dm_fi_tier(declared_period)) r->k = 1;   // 声明就是低档：实测只用于诊断，不把它的周期改小 / 改大
-    return r->k * declared_period;
+// 实测掉拍（12-13 iPhone 实机，引擎 3d8384321，两局）：补帧开着时每 300 帧的报告全是 interpolated 2 / declined 296，挡在「60 帧档一律不补」上。
+//   这款游戏声明交换间隔 1（60 帧档），但重场景里一半帧按 1 拍交、一半按 2 拍（p50 16.7 ms、p95 30–50 ms）——屏幕上就是 60/30 交替的锯齿。
+//   只在「这一帧确实晚了」时补，并且用实测间隔当这一帧的有效周期（deltaTime / 补出帧与真帧的间隔 / GPU 预算同一口径）：
+//   晚了的那一拍里放一帧补出的画面，两帧按实际间隔各占一半，屏幕上回到均匀的一拍；1 拍（跑满）的帧照旧不补。
+// 进出（迟滞）：把「这一帧间隔超过声明周期 1.75 倍」当作一次掉拍，取 EMA（步长 1/16，约 16 帧）；
+//   >= 0.25 进入重场景补帧，< 0.10 退出（退出后不缩拷、不跑 MetalFX，回到 60 帧档原样）。断流（> 6 × 声明周期）清零。
+//   1.75 倍门槛（29.2 ms）：45 / 40 帧的抖动仍按原样放过，只为真掉到 2 拍（33 ms）的帧付缩拷成本。
+// 只对声明 60 帧档生效：其它档位（45 / 40 / 30 / 20）本来就在补帧档里，原规则逐字不变。
+typedef struct { double late_ema; uint8_t on; } dm_fi_heavy_t;
+static inline int dm_fi_heavy_step(dm_fi_heavy_t *h, double declared_period, double gap) {
+    if (declared_period <= 0) { h->late_ema = 0; h->on = 0; return 0; }
+    if (gap <= 0 || gap > declared_period * 6) { h->late_ema = 0; h->on = 0; return 0; }   // 断流：不拿停走前的老读数补
+    double late = gap > declared_period * 1.75 ? 1.0 : 0.0;
+    h->late_ema += (late - h->late_ema) / 16.0;
+    if (h->late_ema >= 0.25) h->on = 1;
+    else if (h->late_ema < 0.10) h->on = 0;
+    return h->on;
 }
-// 有效节拍：声明 60 帧档时按实测整数拍放大，其它档位原样返回
-static inline double dm_fi_rate_eff(dm_fi_rate_t *r, double declared_period, double gap) {
-    double eff = dm_fi_rate_step(r, declared_period, gap);
-    return dm_fi_tier(declared_period) ? declared_period : eff;
+// 这一帧的有效周期：重场景只认实测间隔，夹在声明周期的 1–4 倍之间（超出 = 卡顿 / 加载，不补）
+static inline double dm_fi_heavy_period(double declared_period, double gap) {
+    if (gap < declared_period) return declared_period;
+    if (gap > declared_period * 4) return declared_period * 4;
+    return gap;
 }
-// 按有效节拍判这一帧补不补：k > 1 时还要求这一帧真的按放大后的整数拍交（间隔不小于有效周期的 0.75 倍），
-//   否则游戏刚提速、k 还没回落的那几帧会按放大后的周期出图，真帧比补出帧来得快，画面上多一帧旧画面（k == 1 时与原规则逐字一致）
-static inline int dm_fi_should_interp_rate(double eff_period, double gap, uint32_t k) {
-    if (!dm_fi_should_interp(eff_period, gap)) return 0;
-    return k <= 1 || gap >= eff_period * 0.75;
+// 这一帧补不补：重场景里只在真的掉拍（> 1.75 倍）且不超过 4 拍时才补
+static inline int dm_fi_heavy_allow(double declared_period, double gap, int on) {
+    return on && gap > declared_period * 1.75 && gap <= declared_period * 4;
 }
 
 enum {
