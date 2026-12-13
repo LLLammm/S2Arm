@@ -5650,7 +5650,12 @@ static void tp_load(void) {   // g_tp_lk held (first registration)
         tp_kf k = e.k; k.fp = 0; nvn_hm_put(&g_tp_keys, &k, (void *)1);
     }
     fclose(f); g_tp_cap = tot;
-    const char *e = getenv("DM_TEX_PRE"); g_tp_on = g_tp_nprev && !(e && !strcmp(e, "0"));
+    const char *e = getenv("DM_TEX_PRE");
+    { extern int s2a_guest_file_active(void) __attribute__((weak)); int fb = s2a_guest_file_active ? s2a_guest_file_active() : 0;
+      // 12-13：客体内存已经文件后备（物理内存装不下这款）时不再往上预上传 GPU 贴图——日志里 10 秒预上传 442 MB、
+      //   首用 0；这些私有贴图占的是宿主内存，和客体抢同一块物理内存，只会让缺页更多。DM_TEX_PRE=1 可强行打开。
+      g_tp_on = g_tp_nprev && !(e && !strcmp(e, "0")) && !fb;
+      if (fb && g_tp_nprev) MLOG("[texpre] guest memory is file-backed on this device: uploads ahead are off for this run (%u textures listed)", g_tp_nprev); }
     MLOG("[texpre] first-use list %s: %u textures, %.0f MB%s", p.UTF8String, g_tp_nprev, tot / 1048576.0, g_tp_on ? ", uploading ahead" : g_tp_nprev ? " (DM_TEX_PRE=0: record only)" : "");
 }
 static void tp_save(void) {   // g_tp_lk held: this run's kept frames + the last run's entries not seen again (age + 1, up to 3), written to a temporary file and renamed in the background
