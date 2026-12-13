@@ -3920,7 +3920,7 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Strong defini
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms; double aw, aln, asl, atk, afl; unsigned pso, lib, up, rup; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; stl: upload stall breakdown (nvn_be_stall_take); aw / aln / asl / atk / afl: 这一帧取图里的等待分腿实测（wall 算出的 / tick / sleep / ticket / flip，见 g_acq_* 的注释）
+typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms; double aw, aln, asl, atk, afl; unsigned pso, lib, up, rup, instr; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; instr: submit thread's retired instructions this frame (wall per instruction tells "more commands" from "expensive per command"); stl: upload stall breakdown (nvn_be_stall_take); aw / aln / asl / atk / afl: 这一帧取图里的等待分腿实测（wall 算出的 / tick / sleep / ticket / flip，见 g_acq_* 的注释）
 __attribute__((weak)) void nvn_be_stall_take(char *out, size_t n) { if (n) out[0] = 0; }   // Upload stall breakdown for the long-frame line; strong definition in the Metal backend (nvn_mtl.m), none on Android: empty
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
@@ -4653,7 +4653,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@drawable_ms", nvn_be_drawable_ns_take() / 1e6);
         uint64_t sw = atomic_exchange(&g_sub_wall_ns, 0); g_cpath[f % 16].f = f; g_cpath[f % 16].t = t0 - sw;
         uint64_t sc = atomic_exchange(&g_sub_cpu_ns, 0); g_lf[f % LFN].sw_ms = sw / 1e6; g_lf[f % LFN].sc_ms = sc / 1e6;
-        trow(f, "@sub_wall_ms", sw / 1e6); trow(f, "@sub_cpu_ms", sc / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
+        uint64_t si = atomic_exchange(&g_sub_instr, 0); g_lf[f % LFN].instr = (unsigned)si;
+        trow(f, "@sub_wall_ms", sw / 1e6); trow(f, "@sub_cpu_ms", sc / 1e6); trow(f, "@sub_instr", (double)si);
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0; g_acq_lnk_ns = g_acq_sleep_ns = g_acq_tkt_ns = g_acq_flip_ns = 0;
     if (f >= 8) { double g = nvn_be_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); nvn_gpu_busy_add(&g_gpu_busy, g); uint64_t a, b; if (nvn_be_gpu_span(f - 8, &a, &b) && b / 1e6 > g_gpu_clk_ms) g_gpu_clk_ms = b / 1e6; }   // GPU time is taken 8 frames late (already completed)
@@ -4665,8 +4666,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[2048];
               // 取图等待分腿（12-12 锯齿排查）：wall = 算出的可取用时刻差；tick / sleep / ticket / flip = 各腿实测；rest = 整帧 − 呈现路径 − 四条腿 = 游戏 CPU + 渲染 + 提交（负对照：rest 大 = 卡在帧自己）
               double rest = r->fr - r->nv - (r->aln + r->asl + r->atk + r->afl); if (rest < 0) rest = 0;
-              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; acquire wall %.1f tick %.1f sleep %.1f ticket %.1f flip %.1f rest %.1f; stages %s",
+              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms (%.2f ns an instruction over %u instructions); acquire wall %.1f tick %.1f sleep %.1f ticket %.1f flip %.1f rest %.1f; stages %s",
                        (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms,
+                       r->instr ? r->sc_ms * 1e6 / r->instr : 0, r->instr,
                        r->aw, r->aln, r->asl, r->atk, r->afl, rest, r->stl[0] ? r->stl : "-");
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
