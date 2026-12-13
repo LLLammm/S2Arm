@@ -8463,6 +8463,12 @@ static int udc_on(void) {
 // Mario: off by default (only DM_NVN_TBDR=1 turns it on). These optimizations infer read / write relations from "which textures are bound in texture slots", while 38% of this game's shaders use bindless textures (handles in uniform buffers, NVN_RB_TEXU),
 //   so the inference would miss readers - e.g. deciding an attachment is never read afterwards and not storing it. Turn them back on once they recognize bindless readers.
 static int tbdr_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_TBDR"); v = e && !strcmp(e, "1"); if (!v) MLOG("TBDR optimizations off by default (this game uses bindless textures; DM_NVN_TBDR=1 turns them on)"); } return v; }
+// 覆盖式省略载入（12-13）：一遍的第一笔把所有像素写成不透明、全通道（first_draw_covers 证明），这一遍就不必把附件的旧内容读回片内。
+//   与 TBDR 总开关分开：它不需要「以后谁会读」的推断，只看这一笔自己，所以 bindless 读也安全；这一笔自己绑了原始内存池表时仍放弃（first_draw_covers 里查）。
+//   重场景（f7200 起）attachments per frame load 293 MB，74 个 load-all pass 里能覆盖的那部分是净省的。默认开；DM_NVN_LOADCOVER=0 关（A/B）。
+static int loadcover_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_LOADCOVER"); v = !(e && !strcmp(e, "0"));
+    MLOG("attachment load elision for fully covered passes: %s (DM_NVN_LOADCOVER%s)", v ? "on" : "off", v ? "=0 turns it off" : "=0"); } return v; }
+static uint64_t g_fd_bytes;   // bytes of attachment load skipped this way (report: first-draw coverage)
 static int rt_range_on(void) { static int v = -1; if (v < 0) { const char *e=getenv("DM_NVN_RT_RANGE"); v=e && !strcmp(e,"1"); } return v; }   // Narrow candidate, off by default
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
 // ---------- Cross-submission attachment validity ledger ----------
@@ -8532,6 +8538,8 @@ static void sd_finish(void);
 // Load elision (fully covering first draw): if the draw that opens the pass can be proven to cover a color attachment in full (first_draw_covers), that attachment's load becomes DontCare -
 // the first draw does not blend and writes all channels, every covered pixel is rewritten by it, and the original content is not visible (Switch immediate-mode rendering has no such cost; on TBDR load = reading the whole thing from memory into the tile)
 static const p_draw *g_fd_dw; static const p_draw_idx *g_fd_di;   // The draw that opens the pass (one of non-indexed / indexed); non-null only while draw() is opening a pass
+@class NvShader;
+static int gmem_uses(NvShader *s);   // defined after draw(); bindless raw pool tables (NVN_RB_GMEM)
 static uint64_t g_fd_n;         // Cumulative number of attachments judged elidable
 static int g_fd_why;            // Reason for the most recent failure (Q line of PASSDUMP: 1 no program 2 shader 3 attachment 4 blend/mask/raster 5 depth-stencil test 6 vertex count 7 position attribute 8 format/stream 9 out of bounds 10 address 11 geometry)
 static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level);
@@ -9209,7 +9217,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         pd.colorAttachments[i].clearColor = R.cc[i];
         if (R.clear_c[i]) PD("C %llu c%d cleared to %g,%g,%g,%g", g_stat_pass + 1, i, R.cc[i].red, R.cc[i].green, R.cc[i].blue, R.cc[i].alpha);
         if (bcrt_is(pd.colorAttachments[i].texture)) { if (pd.colorAttachments[i].loadAction != MTLLoadActionLoad) rt_fresh_mark(R.rt.color[i]); pd.colorAttachments[i].storeAction = MTLStoreActionStore; if (i < 8) g_fb_dirty[i] = pd.colorAttachments[i].loadAction != MTLLoadActionLoad; continue; }   // a shadow (bcrt_attach): loaded and stored as is, outside the bookkeeping below
-        int cov = tbdr_on() && !R.clear_c[i] && !(g_fb_want_load >> i & 1) && (g_fd_dw || g_fd_di) && fz_load_covers(i, pd.colorAttachments[i].texture, pd.colorAttachments[i].level);   // 开遍的这一笔要片上读它（g_fb_want_load）：不能跳过载入
+        int cov = (tbdr_on() || loadcover_on()) && !R.clear_c[i] && !(g_fb_want_load >> i & 1) && !g_rp_layered && (g_fd_dw || g_fd_di) && fz_load_covers(i, pd.colorAttachments[i].texture, pd.colorAttachments[i].level);   // 分层遍不省：只写其中几层时，其余层的旧内容还得留着   // 开遍的这一笔要片上读它（g_fb_want_load）：不能跳过载入
         if (!R.clear_c[i] && (g_fd_dw || g_fd_di) && !cov) PD("Q %llu c%d load cannot be skipped why=%d", g_stat_pass + 1, i, g_fd_why);
         if (cov) {
             static int probe = -1; if (probe < 0) { probe = getenv("DM_NVN_LOADPROBE") ? atoi(getenv("DM_NVN_LOADPROBE")) : 0; if (probe) MLOG("DM_NVN_LOADPROBE: attachments whose load can be skipped are cleared to a sentinel color and read back to check"); }
@@ -9218,7 +9226,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
                 if (!g_lp) g_lp = [NSMutableArray array];
                 [g_lp addObject:@[pd.colorAttachments[i].texture, @(pd.colorAttachments[i].level), @(pd.colorAttachments[i].slice), @(g_stat_pass + 1), @(i), @(R.rt.color[i]->serial), @(pm)]]; }
             else pd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-            g_fd_n++;
+            g_fd_n++; g_fd_bytes += att_bytes(pd.colorAttachments[i].texture, pd.colorAttachments[i].level);
         }
         if (pd.colorAttachments[i].loadAction != MTLLoadActionLoad) rt_fresh_mark(R.rt.color[i]);
         xv_touch_add(R.rt.color[i]->serial, (uint32_t)pd.colorAttachments[i].level, (uint32_t)pd.colorAttachments[i].slice,
@@ -17762,6 +17770,7 @@ static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level) {
     __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil; if (!pr) return g_fd_why = 1, 0;
     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs || !fs || vs->rf.pos_attr < 0 || fs->rf.may_discard || fs->rf.writes_smask || !(fs->rf.color_mask >> i & 1)) return g_fd_why = 2, 0;
+    for (int k = 0; k < 5; k++) if (gmem_uses(pr->sh[k])) return g_fd_why = 12, 0;   // bindless: this draw can read the old content through a pool table handle
     if (!t || t.sampleCount != 1 || t.textureType == MTLTextureType3D) return g_fd_why = 3, 0;
     if ((S.color.blend_en >> i & 1) || ((S.chmask.mask >> (4 * i)) & 0xf) != 0xf || S.ms.a2c || S.poly.mode != NVN_POLYGON_MODE_FILL) return g_fd_why = 4, 0;
     if (R.rt.depth && ((S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) || S.ds.st)) return g_fd_why = 5, 0;
@@ -19511,6 +19520,11 @@ static void fb_report(uint64_t frame) {   // every 300 frames: hits per layer an
                  (unsigned long long)frame, (unsigned long long)dd, (unsigned long long)(g_fb_depth_reuse - dr0), (unsigned long long)(g_dsnap_unused - du0),
                  (unsigned long long)(g_dsnap_st_dw - sd0), (unsigned long long)(g_dsnap_st_clear - sc0), (unsigned long long)(g_dsnap_st_other - so0));
         dd0 = g_fb_depth; dr0 = g_fb_depth_reuse; du0 = g_dsnap_unused; sd0 = g_dsnap_st_dw; sc0 = g_dsnap_st_clear; so0 = g_dsnap_st_other; }
+    {   static uint64_t pfd, pfd_b;
+        uint64_t fd = __atomic_load_n(&g_fd_n, __ATOMIC_RELAXED), fdb = __atomic_load_n(&g_fd_bytes, __ATOMIC_RELAXED);
+        if (fd != pfd) MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
+                            (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)fd, (fdb - pfd_b) / 1048576.0);
+        pfd = fd; pfd_b = fdb; }
     {   static uint64_t ev0; MLOG("same-pass feedback sampling up to frame %llu: snapshot pool keeps %.1f MB (cap %u MB), %llu released at the cap since the last report",
                                   (unsigned long long)frame, g_fbsnap_bytes / 1048576.0, FB_SNAP_CAP >> 20, (unsigned long long)(g_fbsnap_cap_evict - ev0)); ev0 = g_fbsnap_cap_evict; }
 }
