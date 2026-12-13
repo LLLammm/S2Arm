@@ -294,7 +294,11 @@ API_AVAILABLE(macos(26.0), ios(26.0))
 static NvPresentFI *fi_get(CAMetalLayer *layer, NSUInteger cw, NSUInteger ch) {
     NvPresentFI *f = g_fi;
     NSUInteger hw = (NSUInteger)layer.drawableSize.width, hh = (NSUInteger)layer.drawableSize.height;
-    static int maxh = -1; if (maxh < 0) { const char *e = getenv("DM_PRESENT_FI_MAXH"); maxh = e && atoi(e) > 0 ? atoi(e) : 1080; }
+    // 插值输入的高度上限（画面按它缩放）：12-13 实机 1080p 下一次插值约 13 ms，重场景里游戏自己 24–37 ms，
+    //   加起来装不进周期、GPU 预算把补帧全程挡掉（报告里「paused, over the GPU budget」）；720p 输入约 6–7 ms，
+    //   同场景 24+7=31 ms 能进 2 拍（33.3 ms）的预算。补出的帧按真帧尺寸摆，真帧仍是全分辨率。
+    //   DM_PRESENT_FI_MAXH=1080 回到全尺寸输入（轻场景想更锐利时用）。
+    static int maxh = -1; if (maxh < 0) { const char *e = getenv("DM_PRESENT_FI_MAXH"); maxh = e && atoi(e) > 0 ? atoi(e) : 720; }
     double s = ch > (NSUInteger)maxh ? (double)maxh / ch : 1;
     int iw = (int)(cw * s) & ~1, ih = (int)(ch * s) & ~1;
     if (f && f->hw == hw && f->hh == hh && f->hpf == layer.pixelFormat && f->w == iw && f->h == ih) return f;

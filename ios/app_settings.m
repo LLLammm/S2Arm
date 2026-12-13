@@ -514,6 +514,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     if (fpsP && [self fpsLevels].count > 1) [rows addObject:@20];   // 帧率档位（两档以上才列）
     [rows addObject:@9];
     [rows addObject:@13];   // 能效核模式（小核运行，S2AEcoreMode）三态：关 / 小核（全部游戏线程落能效核，降发热省电）/ 小核＋关键路径（主线程与提交线程留性能核，帧率与补帧更稳）
+    [rows addObject:@22];   // 动态帧率（S2A_PACE120，12-13）：120 Hz 屏的 8.33 ms 细格子，没拨过 = 开
     return rows;
 }
 - (UITableViewCell *)cellForGroup:(NSInteger)group row:(NSInteger)row {
@@ -620,6 +621,20 @@ static NSString *recommended_note(NSString *key, NSString *note) {
                 [s2a_ios_settings_defaults() setObject:values[i] forKey:@"S2AEcoreMode"];
                 [weakSelf refresh];
             } identifier:@"settings.ecore"];
+        }
+        if (kind == 22) {   // 动态帧率（S2A_PACE120，12-13）：120 Hz 屏的 8.33 ms 细格子，40 帧不再掉到 30；没拨过 = 开
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+            cell.textLabel.text = S2AL(@"gfx.pace120"); cell.textLabel.numberOfLines = 0; cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.text = S2AL(@"game.pace120.note"); cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor; cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES; cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UISwitch *control = [UISwitch new];
+            control.on = s2a_ios_pace120_on_in(s2a_ios_settings_defaults());
+            control.accessibilityLabel = cell.textLabel.text; control.accessibilityIdentifier = @"settings.pace120";
+            [control addAction:[UIAction actionWithHandler:^(UIAction *action) {
+                [s2a_ios_settings_defaults() setBool:((UISwitch *)action.sender).on forKey:@"S2APace120"];
+            }] forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = control; return cell;
         }
         if (kind >= 6) return [self toggleCell:kind];
         row = kind;
