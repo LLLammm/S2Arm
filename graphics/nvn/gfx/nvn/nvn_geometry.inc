@@ -1289,8 +1289,7 @@ static void mtk_kick(id m, const pso_key *pk, NvShader *ts, NvShader *ms, NvShad
 //   紧挨着「没等到、本帧跳过」的那一帧。12-12 起可丢的那笔也不再首用跳过（同普通管线），诊断用的每帧预算 DM_NVN_MESH_WAIT_MS 一并删
 static uint64_t g_mtk_waits, g_mtk_wait_ns, g_mtk_wait_max, g_mtk_wait_over;
 static id mtk_wait(const mtk_key *mk, const char *why) {
-    uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed); if (f != g_mtk_wait_frame) { g_mtk_wait_frame = f; g_mtk_wait_frame_ns = 0; }
-    uint64_t budget = (uint64_t)mtk_budget_ms() * 1000000ull, cap = (uint64_t)pso_unsafe_wait_ms() * 1000000ull, t0 = bp_now(); __unsafe_unretained id p = nil; int done = 0;
+    uint64_t cap = (uint64_t)pso_unsafe_wait_ms() * 1000000ull, t0 = bp_now(); __unsafe_unretained id p = nil; int done = 0;
     atomic_fetch_add(&g_fu_waiting, 1);   // let background prewarm & cloud-od yield the Metal compiler lane while the submit thread waits on a mesh pipeline
     while (!mtk_pace()) {
         os_unfair_lock_lock(&g_pso_mtk_lock); p = hm_get_id(&g_pso_mtk, mk); os_unfair_lock_unlock(&g_pso_mtk_lock);
@@ -1299,7 +1298,7 @@ static id mtk_wait(const mtk_key *mk, const char *why) {
         usleep(200);
     }
     atomic_fetch_sub(&g_fu_waiting, 1);
-    uint64_t dt = bp_now() - t0; g_mtk_wait_frame_ns += dt; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
+    uint64_t dt = bp_now() - t0; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
     if (!done) g_mtk_wait_over++;
     fuw_note(FUW_MESH, dt);   // (g)（诊断）
     if (!(g_mtk_waits & (g_mtk_waits - 1)) || !done) MLOG("%stask / mesh first use (%s) waited for its background pipeline %.1f ms (%s); %llu waits so far, %.1f ms in all, longest %.1f ms, %llu not ready in time (skipped; stuck-compiler cap DM_NVN_PSO_UNSAFE_WAIT_MS %d ms)",
