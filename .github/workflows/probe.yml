@@ -17,3 +17,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - run: echo hello from macos-latest; sw_vers
+  macos-15:
+    runs-on: macos-15
+    steps:
+      - run: echo hello from macos-15; sw_vers; xcodebuild -version
+  macos-14:
+    runs-on: macos-14
+    steps:
+      - run: echo hello from macos-14; sw_vers; xcodebuild -version
