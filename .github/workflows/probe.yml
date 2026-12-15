@@ -1,0 +1,18 @@
+name: probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello from ubuntu; uname -a
+  macos:
+    runs-on: macos-26
+    steps:
+      - run: echo hello from macos; sw_vers; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+  macos-default:
+    runs-on: macos-latest
+    steps:
+      - run: echo hello from macos-latest; sw_vers
