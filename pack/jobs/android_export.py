@@ -279,7 +279,7 @@ def _adb(adb, serial, *args, timeout=600):
     return out.returncode, (out.stdout or "") + (out.stderr or "")
 
 
-def push_to_phone(adb, serial, s2arm, img, folder):
+def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
     """两件套推进手机上通用 App 的「放这里导入」文件夹，再拉起 App（App 启动 / 回前台时扫这个文件夹导入）。
     先 pm path 查通用 App 在不在：不在就不推也不拉起（app_missing）。失败 → Failure android_install_failed，facts = {reason, serial, s2arm, img, folder}"""
     def fail(text, app_found=True):
@@ -291,8 +291,14 @@ def push_to_phone(adb, serial, s2arm, img, folder):
     rc, text = _adb(adb, serial, "shell", "mkdir", "-p", IMPORT_DIR, timeout=60)
     if rc:
         fail(text)
-    for path in (img, s2arm):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
-        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}")
+    # progress(已推字节, 总字节)：两个文件合计，每核对上一块报一次（#3081：大包推送几十分钟界面一动不动，玩家只能 adb shell ls 看文件涨）
+    sizes = [Path(x).stat().st_size for x in (img, s2arm)] if progress else [0, 0]
+    for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
+        on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
+        try:
+            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
+        except OSError as error:
+            text = f"读不了电脑上的 {path}：{type(error).__name__}: {error}"  # 非玩家句
         if text is not None:
             fail(text)
     rc, text = _adb(adb, serial, "shell", "monkey", "-p", APP_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
@@ -315,7 +321,8 @@ def _remote_size(adb, serial, path):
 
 
 def _feed(adb, serial, local, part, off, n):
-    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。"""
+    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。
+    本地文件打不开 / 读出错照抛 OSError（#3147：原先和 adb 断开一起吞掉，玩家只看到「没有进展」）"""
     kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
@@ -332,10 +339,15 @@ def _feed(adb, serial, local, part, off, n):
                 b = f.read(min(left, 1 << 20))
                 if not b:
                     break
-                proc.stdin.write(b)
+                try:
+                    proc.stdin.write(b)
+                except OSError:
+                    break   # adb 先断：原因在它的输出里
                 left -= len(b)
-    except (BrokenPipeError, OSError):
-        pass   # adb 先断：原因在它的输出里
+    except OSError:
+        proc.kill()
+        proc.communicate()
+        raise
     # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
     # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
     try:
@@ -364,7 +376,7 @@ def _chunk_matches(adb, serial, local, part, off, n):
     return rc == 0 and text.split()[:1] == [h.hexdigest()]
 
 
-def push_resumable(adb, serial, local, remote):
+def push_resumable(adb, serial, local, remote, on_progress=None):
     """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
     先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
     按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
@@ -405,6 +417,8 @@ def push_resumable(adb, serial, local, remote):
                 have = _remote_size(adb, serial, part) or 0
         if _chunk_matches(adb, serial, local, part, ok, end - ok):
             ok, bad = end, 0
+            if on_progress:
+                on_progress(ok)   # 只报核对上的前缀：推了没核对的不算进度
             continue
         bad += 1
         if bad >= PUSH_BAD:
@@ -423,6 +437,11 @@ def build_job(c):
     if not enabled():
         raise Failure("安卓出包还没开放。", code="android_disabled")
     sys.path.insert(0, str(c.engine))
+    import downstream
+    # 玩家选了下游深度方案、方案登记了安卓：这一单不走一键出包，改用下游做包工具出导入包 + 登记的那份 APK（pack/jobs/downstream.py）
+    scheme = downstream.requested(c, dict(id=c.r.get("gameId") or ""))
+    if scheme and downstream.target(scheme, "android"):
+        return _build_downstream(c, scheme)
     from pack.targets.android import adapter
     extra = {}
     engine = engine_dir(c)
@@ -463,6 +482,31 @@ def build_job(c):
         _push(c, serial, result)
     ms.record(c, size_gb, gameId=gid)
     return dict(result, installedSerial=serial)
+
+
+def _build_downstream(c, scheme):
+    """下游深度方案的安卓一单（不走 adapter.build / 一键出包）：下游做包工具出导入包 + 登记的那份 APK（downstream.build_android），
+    请求带 installSerial 就接着装到那台手机（装 APK、推游戏资源与导入包、拉起 App；downstream.install_android）。
+    里程碑与「推到手机」同原版路线：只少了中间几步（安卓一份计划 android_downstream / _push）"""
+    import downstream
+    import milestones as ms
+    gid = (c.r.get("gameId") or "").upper()
+    game = next((g for g in c.catalog()["games"] if g["id"].upper() == gid), None)
+    if not game:
+        raise Failure("游戏库里没有这款游戏。")
+    serial = c.r.get("installSerial") or None
+    if downstream.HOST not in downstream.hosts(scheme, "android"):
+        raise Failure(f"{scheme['name']} 的安卓包只能在 Mac 上出：用 Mac 版 S2Arm 才能选它。", code="downstream_ineligible")
+    size_gb = _size_gb(c, gid)
+    result = downstream.build_android(c, game, scheme, keep_input=bool(serial))
+    try:
+        if serial:
+            ms.enter(c, "push")
+            result.update(installedSerial=serial, installed=downstream.install_android(c, serial, result["downstream"]))
+    finally:
+        downstream.release_android_input(result["downstream"])   # 展开的 RomFS 是一整份游戏资源（5.6 GB）：装机完就删
+    ms.record(c, size_gb, gameId=gid)
+    return result
 
 
 def _size_gb(c, gid):
@@ -579,4 +623,4 @@ def _push(c, serial, result):
         raise Failure("安卓包已出好，装到手机没成功。", code="android_install_failed", internal=f"{info['code']}: {info['message']}"[-600:],
                       facts=dict(reason="adb_missing", serial=serial, s2arm=str(result["s2arm"]), img=str(result["img"]),
                                  folder=str(result["folder"]))) from None
-    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"])
+    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"], progress=getattr(c, "progress", None))

@@ -42,6 +42,10 @@ cases = [
     ('flags-unknown-accepted', [('if ((flags & ~REC_FLAGS_KNOWN) || !rec_well_formed', 'if (!rec_well_formed')], 'unknown flag bit is filtered'),
     ('keep-v5-file', [('#define NVK_PROG_WARM_OLD_PREFIX "programs-v"', '#define NVK_PROG_WARM_OLD_PREFIX "programs-v1"')], 'save drops the old-format files'),
     ('drop-current-file', [(' ||\n            !strcmp(e->d_name, NVK_PROG_WARM_NAME)) continue;', ') continue;')], 'v6 record header and both c1 blocks keep their size'),   # 连本版文件一起删：落盘即丢
+    ('note-reverse-recency', [('        if (alias) touch_locked(&g.v[rat]);\n        touch_locked(&g.v[at]);',
+                              '        touch_locked(&g.v[at]);\n        if (alias) touch_locked(&g.v[rat]);')],
+     'variant touch follows representative in persisted recency order'),
+    ('stale-note-proof', [('g.v[at].note_version == proof->version &&', '')], 'metadata ABA invalidates proof'),
     ('compute-warm-default-off', [('    int cs = nvn_plat_flag("nvk_compute_warm", 1);', '    int cs = nvn_plat_flag("nvk_compute_warm", 0);')], 'compute warm default includes and prioritizes compute program'),
 ]
 for name, edits, expect in cases:
@@ -76,7 +80,7 @@ repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 prog, pipe = repo/'android/native/nvn/nvn_vk_prog_warm.c', repo/'android/native/nvn/nvn_vk_pipe_warm.c'
 OD = '    const int other_device = !bad && (memcmp(buf + 60, device_key, 32) || (int32_t)get_u32(buf + 48) != pc_abi);'
 cases = [
-    ('no-reident', prog, [('        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id)) { input_bad++; continue; }',
+    ('no-reident', prog, [('        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id, &encoded_len)) { input_bad++; continue; }',
                            # 只撤重算：解码与校验照留（后面还要读解码出的 dec），否则变体读未初始化的 dec，gcc -Werror 编不过
                            '        if (s2a_input_identity_decode(blank, il, dec, NULL, 0) || !blank_check(&dec->id) || dec->id.stage_mask != s.rec.stage_mask) { input_bad++; continue; }\n'
                            '        memcpy(now_id, s.rec.identity, 32); (void)reident;')], '身份 = 本局直接编码的 SHA-256'),
@@ -207,7 +211,7 @@ import os, pathlib, subprocess, sys
 from contextlib import contextmanager
 tmp, revision = map(pathlib.Path, sys.argv[1:])
 program, = revision.glob('shaders/direct/warm-vk/*/programs-*.bin')
-pipe = program.with_name('pipes-v2-352.bin')
+pipe, = program.parent.glob('pipes-v2-*.bin')   # 名字带配方字节数（NVK_PW_DESC_BYTES），按通配取
 def check(programs, pipes):
     subprocess.run([tmp/'t_seed', '--installed', revision, tmp/'cache', str(programs), str(pipes)], check=True, timeout=10)
     print(f'loaded programs={programs} pipes={pipes}', flush=True)
@@ -303,7 +307,7 @@ for entry in list(warm_vk.iterdir()):   # 上一段把 cohort 目录换成了别
 seed_dir, = warm_vk.iterdir()
 nw = seed_dir/'nowindow'
 nw_prog, = nw.glob('*.program')
-nw_pipe = nw/'pipes-v2-352.bin'
+nw_pipe, = nw.glob('pipes-v2-*.bin')
 assert nw_prog.is_symlink() and nw_pipe.is_symlink(), 'installer must publish nowindow leaves as object links'
 
 class Red(Exception):

@@ -103,6 +103,8 @@ RECOVERY = {
     "android_install_failed": "推到手机没成功：按原因处理后点「重新推到手机」（没允许调试 → 在手机上允许这台电脑的 USB 调试；断开或没找到 → 检查数据线、重新连上；"
                               "空间不足 → 在手机上腾出空间，游戏有几 GB；没装 S2Arm → 先在手机上装一次 S2Arm-Android 安装包（.apk）；"
                               "其他 → 也可以手动把两个文件拷进手机的「放这里导入」文件夹，或点「故障报修」发给我们）。",
+    "android_signature_conflict": "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。"
+                                  "同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。",
     "reader_unavailable": "重新安装完整的 S2Arm，然后重新导入游戏。",
     "engine_incomplete": "重新安装完整的 S2Arm，然后点「重新检查」。",
     "engine_toolchain_newer": "把 S2Arm 更新到最新版（新版认得你的 Xcode），然后再点一次。",
@@ -159,6 +161,7 @@ RECOVERY = {
     "aoc_missing": "本体已出好，照常安装即可；没解出的追加内容不在包里，游戏里用不到那部分内容。请导出诊断反馈，解码支持后重新打包即可带上。",
     "kit_oversized": "游戏照常能玩、能装；只是这款的程序件里混进了不该有的大文件，多占电脑空间、装机多推一些。请导出诊断反馈给我们。",   # 程序件（除改写产物）超过 300 MB：资源镜像混进同层（library.loud_if_kit_oversized），出包不拦、当场看见
     "direct_offline_empty": "游戏照常能玩，但着色器都要在游戏里现编，会明显更费电、更卡（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能提前编好。",
+    "direct_partial": "游戏照常能玩，只是没提前编好的着色器第一次遇到要在游戏里现编，会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 两路抽取有一路作废（milestones.ShaderNotes，12-13）
     "direct_kept_previous": "不用做什么，照常玩；手机上原来那份着色器库没动。想知道这次为什么没更新成，可以导出诊断反馈给我们。",
     "base_pipelines_missing": "游戏照常能玩，只是第一次遇到的画面要手机现编，开头会卡一下、更费电（编过的会记住）。导出时勾上要装的设备，或先把设备连到这台电脑一次，再重新出包就能带上。",   # 随包基础管线一份都没出（ipa.base_pipelines_note，12-02）
     "base_pipelines_partial": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 随包基础管线出了但没出全（ipa.base_pipelines_note，12-09）
@@ -514,6 +517,7 @@ LOG_CAUSES = (
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
     # 直连库 Metal 一份都没出（Build.cs Metal.Tally）：这台机器上的 Metal 编译器用不了
     (r"Metal 库一份都没出", "metal_unavailable"),  # 非玩家句
+    (r"这台电脑没装好离线着色器（Darling", "metal_unavailable"),  # 非玩家句：Linux 出 iPhone 包缺离线着色器、玩家没选不带着色器库（oneclick_win.py no_shader_gate）
     # 资源包核对（pack/verify.py）：包里那份读出的 SHA 和 pack.py 记进 index 的不一样——同一个文件（NTFS 硬链接 / 克隆）两次读出不同，
     #   多见于读盘不稳定或有程序在改游戏库里的文件；核对已让这几个文件下次重算（11-13 玩家报错原先落成未归类 package_failed）
     (r"SHA 与 index 不符", "package_verify_mismatch"),  # 非玩家句
@@ -591,7 +595,9 @@ def gather_evidence(log, texts=()):
         if text is None:
             continue
         followed += 1
-        chunks.append((path, text))
+        # 来源只记文件名（同上主日志）：整条路径写进「归因 …：<路径> 里「<原文>」」后，脱敏按路径吞到行尾、把引号里的错误原文一起换成占位
+        #   （玩家机路径都在 /Users 下；12-11 门禁台临时目录在 /private/var 下时同样显形：「No space left on device」「build.log」都没了）
+        chunks.append((Path(path).name, text))
         queue += list(_log_paths(text))
     return chunks
 

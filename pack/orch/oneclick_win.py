@@ -643,6 +643,23 @@ def mem_avail_mb():
     return int(m[1] >> 20) if m else None
 
 
+# Windows metal.exe 每个编译进程的内存（MB）：12-10 i9-13900HX / 32 GB 实测，编批库段每秒采样 1503 个已结束的 metal / metallib 进程
+#   （bin\metal.exe 外壳 + metal\<版本>\bin\metal.exe 编译器同名都计入）：峰值工作集 max 93、p99 84；活过 1 秒以上的 71 个 p90 84。
+#   向上取整留余量。原先沿用 Mac 的 1065 / 420，Windows 上把路数压到 1–3 路（32 线程机器空闲 2.5 GB 时只开 1 路）
+WIN_METAL_PEAK_MB, WIN_METAL_P90_MB = 128, 96
+# Linux（Darling 里跑 Apple 的 metal）：12-10 实测编批库段 1503 个进程 /proc VmHWM max 196、p99 136、p90 120（活过 1.5 秒的 p90 130），向上取整
+LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB = 256, 160
+# Mac：同 tools/cores.sh 缺省（12-10 重量 RSS 最大 189、p90 102，向上取整；原 1065 / 420 是编批库每批源码封顶 0.5 MB 之前量的）
+MAC_METAL_PEAK_MB, MAC_METAL_P90_MB = 256, 128
+
+
+def metal_mb():
+    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows、Linux、Mac 各用上面实测值"""
+    if WIN: return WIN_METAL_PEAK_MB, WIN_METAL_P90_MB
+    if LINUX: return LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB
+    return MAC_METAL_PEAK_MB, MAC_METAL_P90_MB
+
+
 def parallel(jobs, gb, avail_mb=None):
     """(抽取 / 改写这类吃内存的重活路数 S2A_CPU_BAKE, 直连库编译路数 J)：同 Mac tools/cores.sh 的口径，按内存封顶。
     #711（11-11）：原先两者都直接取 --jobs（缺省逻辑核数），16 GB / 16 核以上的 Windows 机抽取开满核数路、MemoryError。
@@ -650,7 +667,7 @@ def parallel(jobs, gb, avail_mb=None):
     预算 = 物理内存 × 3/4，和「此刻可用内存 − 1 GB」取小（执行锁读写化后玩着一款时也能出包：那局占着的内存不算进来就会开过头；
     机器空闲时可用内存比总量的 3/4 多，预算和原来一样）：
     - 重活：min(jobs, 预算 GB ÷ 1.5 GB)
-    - 直连库：min(jobs, 1 + (预算 MB − dsh 主进程 1740 MB − 1 个 metal 峰值 1065 MB) ÷ metal p90 420 MB)
+    - 直连库：min(jobs, 1 + (预算 MB − dsh 主进程 1740 MB − 1 个 metal 峰值) ÷ metal p90)，metal 两个数按平台取（metal_mb）
     都至少 1；环境给了 S2A_CPU_BAKE / S2A_DIRECT_J 就用给的；内存读不到按 jobs（不拦，照旧跑）"""
     bake = direct_j = jobs
     if gb:
@@ -658,9 +675,16 @@ def parallel(jobs, gb, avail_mb=None):
         if avail_mb is not None:
             budget_gb, budget_mb = min(budget_gb, max(0, avail_mb - 1024) // 1024), min(budget_mb, max(0, avail_mb - 1024))
         bake = min(jobs, budget_gb * 2 // 3)
-        direct_j = min(jobs, 1 + (budget_mb - 1740 - 1065) // 420)
+        peak, p90 = metal_mb()
+        direct_j = min(jobs, 1 + (budget_mb - 1740 - peak) // p90)
     env = lambda k, d: int(os.environ[k]) if os.environ.get(k, '').isdigit() and int(os.environ[k]) > 0 else d
     return max(1, env('S2A_CPU_BAKE', bake)), max(1, env('S2A_DIRECT_J', direct_j))
+
+
+def linux_metal_env(env):
+    """Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，要调 Metal 工具的子进程（抽取 + 直连库、随包管线）都用这份环境"""
+    env['S2A_METAL_BACKEND'] = 'darling'
+    env['PATH'] = (os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')) + os.pathsep + env['PATH']
 
 
 def direct(run, cur, target, jobs, tid=None, name='direct'):
@@ -693,10 +717,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     # Python / C# 编译器包装都读这个目录，metal 与 metallib 必须来自同一安装。
     if WIN and target != 'android': env['S2A_METAL_BIN'] = mixed(metal_bin())
     if LINUX and not WIN and target != 'android':
-        # Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，Build.cs / dmsh_chain.py 不用改。
-        env['S2A_METAL_BACKEND'] = 'darling'
-        shim = os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')
-        env['PATH'] = shim + os.pathsep + env['PATH']
+        linux_metal_env(env)
     if dsx: env['DSX_LIB'] = mixed(dsx)
     gv = ((prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX and not WIN
           else prebuilt('glslang/glslangValidator.exe'))   # OpenGL 款离线翻译（gl_shaders.py 认 GLSLANG）：预编的在、调用方没另给就用它
@@ -725,9 +746,23 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     return built_lib(run, out)
 
 
+SHADERS_PARTIAL = '有一部分着色器没能提前编好：'   # 作业层按这一行上完成页（pack/jobs/milestones.py ShaderNotes）
+
+
+def extract_lost(log):
+    """直连库日志里「S2Arm 抽取没跑成（原因；…/s2x.log）」→ 原因（去掉文件路径）；没有 → ''。
+    12-13：Windows 上这一路作废、一款 115 支只剩 3 支，出包照样一路绿，玩家和我们都看不出来"""
+    try: text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError: return ''
+    m = re.search(r'S2Arm 抽取没跑成（(.*)；[^；\n]*s2x\.log），只用直连抽取的结果', text)
+    return re.split(r""":\s*['"]""", m[1], maxsplit=1)[0].strip()[:160] if m else ''
+
+
 def built_lib(run, out):
     """直连库工具跑完 → 输出目录；没出（这款没有可抽的着色器，工具正常退出却不建目录）→ None，调用方按「不带直连库」照常出包。
     12-05 D-SGRF：原先不管建没建都返回路径，组工作根拿它建联接报「联接目标不存在」，非 NVN 图形的款安卓包每次都出不了"""
+    why = extract_lost(run.out / 'direct_lib.log')
+    if why: run.say(f'【黄】{SHADERS_PARTIAL}{why}')
     if Path(out).is_dir():
         return out
     run.say('这款没有可出的直连库（没有可抽的着色器），不带直连库照常出包')
@@ -754,6 +789,20 @@ def _linux_metal_ready():
                    f'{"、".join(bad)}；在设置里重装离线着色器后再出包')
     os.environ['S2A_METAL_TOOLCHAIN'] = str(root)
     return True
+
+
+def no_shader_gate(run, target, allowed):
+    """Linux 出 iPhone / iPad 包、离线着色器没装好：开头就停（不解包、不让玩家白等），除非玩家明说不带着色器库也出（allowed）。
+    原先只在直连阶段打一行【黄】、照出缺库包（同 0.7.3 Windows 缺 Metal：玩家以为出好了，游戏里一路现编 7–9 帧）。
+    Windows 不走这里：缺 Metal 由启动器出包前的确认页告知、玩家自选（#3030），作业层照旧跳过直连库"""
+    if not LINUX or WIN or target == 'android' or _linux_metal_ready():
+        return
+    if not allowed:
+        raise Fail('这台电脑没装好离线着色器（Darling + Apple Metal Toolchain），出 iPhone / iPad 包编不了着色器库：'
+                   '在 S2Arm「设置 → 离线着色器」点「下载并安装离线着色器」，装好后重新出包。'
+                   '确实要不带着色器库出（游戏里首次遇到的画面现编、前几分钟会卡）：出包确认页选「仍然出包」，'
+                   '控制口请求带 withoutShaders: true，命令行加 --without-shaders')
+    run.say('【黄】离线着色器没装好，按玩家明确选择不带着色器库出包：游戏里首次遇到的画面现编、前几分钟会卡')
 
 
 def mac_targets():
@@ -794,6 +843,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     rows = [l.split('\t') for l in p.stdout.splitlines() if l.count('\t') >= 2]
     croot = os.environ.get('S2A_DIRECT_CACHE_ROOT'); cache = (Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
     env = dict(os.environ, PYTHONUTF8='1', S2A_METAL_BIN=mixed(metal_bin()))
+    if LINUX and not WIN: linux_metal_env(env)
     for d in Path(dlib).glob('pipelines*'): rmtree_loud(d)
     # 按系统大版本分目录（同 Mac pack/stage_direct_cpso.sh：iOS 27 设备不认 26 目标的归档）；Metal 工具出不了的大版本（12-02 Windows 出包机上的
     #   32023.850 不认 iOS 27、不认 g19p）这一份就没有，记事件，作业层完成页按缺的大版本明说（pack/jobs/ipa.py base_pipelines_note）
@@ -874,7 +924,13 @@ def product(run, cur, dlib, w=None):
     for e in os.listdir(cur):
         s = cur / e
         if e in ('pkg', 'shaders'): continue
-        junction(w / e, os.path.realpath(s)) if s.is_dir() else shutil.copy2(s, w / e)
+        if s.is_dir(): junction(w / e, os.path.realpath(s))
+        elif e == 'romfs.std':
+            # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
+            #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
+            from pack.orch import roots as orch_roots
+            orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
+        else: shutil.copy2(s, w / e)
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w
@@ -1148,6 +1204,9 @@ def main(argv=None):
     ap.add_argument('--check', action='store_true'); ap.add_argument('--from-extract'); ap.add_argument('--events')
     ap.add_argument('--rt-shaders', metavar='DIR')   # 内部验证包：真机转储的着色器并进解包目录（put_rt）；不给 = 不带（缺省行为不变）
     ap.add_argument('--install', metavar='UDID'); ap.add_argument('--name'); ap.add_argument('--suffix'); ap.add_argument('--plumesign'); ap.add_argument('--devpush')
+    # Linux 没装好离线着色器（Darling + Apple Metal Toolchain）时，要玩家明说「不带着色器库也出」才出（12-11）：界面在确认页选「仍然出包」、
+    #   控制口带 withoutShaders、命令行给本参数（作业层把请求里的 withoutShaders 换成 S2A_NO_SHADER_LIB_OK=1 传下来）
+    ap.add_argument('--without-shaders', action='store_true')
     ap.add_argument('--patches', action='store_true')   # 维护方出包机道：解包后按真构建号取统一包的社区补丁（community_patches），同启动器作业层 patches.prepare
     a = ap.parse_args(argv)
     if a.install and a.target != 'ios': ap.error('--install 只用于 --target ios')
@@ -1178,6 +1237,7 @@ def main(argv=None):
     #   Metal 不是必需的：没有就这次不带着色器库（direct 里跳过），游戏里首次遇到的画面现编
     for n, _, why, *_ in bad: run.say(f'【黄】环境自检说缺 {n}：{why}（照做，到要用它的那步再看）')
     try:
+        no_shader_gate(run, a.target, a.without_shaders or os.environ.get('S2A_NO_SHADER_LIB_OK') == '1')
         x, tid, src_dir = from_extract(run, a.from_extract) if a.from_extract else unpack(run, a.source, a.title_id)
         if a.rt_shaders:
             if a.from_extract: raise Fail('--rt-shaders 不和 --from-extract 同用（那是别人的解包目录，不往里写）：把转储放进解包目录的 rt_shaders/')

@@ -12,14 +12,19 @@ ifeq ($(shell uname -s),Darwin)
 NVN_REPLAY_WEAK = $(shell S2A_GATE_STEP=0 python3 tools/weak_link_decl.py flags replay)   # 用到才求值（= 不是 :=）：本文件随 runtime 总 make 引入，iOS 出壳也会读到这行；立即求值会让出壳去扫安卓源码（壳输入表外 112 个文件）
 endif
 NVN_REPLAY_SCAN = perl -0pe 's\#/\*.*?\*/\#\#gs; s\#//[^\n]*\#\#g' $(NVN_REPLAY_DIR)/rp_*.c $(NVN_REPLAY_DIR)/rp_*.h $(wildcard $(NVN_REPLAY_DIR)/rp_*.inc) $(NVN_REPLAY_DIR)/nvn_unimpl.c $(NVN_REPLAY_DIR)/nvn_unimpl.h $(NVN_REPLAY_DIR)/nvn_plat.h
+NVN_REPLAY_TEST_FLAGS := -DS2A_TEST_ALIAS_POOL -DS2A_TEST_REPLAY_PERF -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR)
+NVN_REPLAY_TEST_SRC := graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE)
 .PHONY: native-test-nvn_replay
 native-test-nvn_replay:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
-	  -o $(BUILD)/tests/t_nvn_replay graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	$(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) -o $(BUILD)/tests/t_nvn_replay $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	@bad=$$($(NVN_REPLAY_SCAN) | grep -nE '\b(MTL[A-Za-z0-9_]*|CAMetal[A-Za-z]*|Vk[A-Z][A-Za-z0-9]*|VK_[A-Z0-9_]+|vk[A-Z][A-Za-z]*|ANativeWindow|AHardwareBuffer|OHNativeWindow|__system_property_get|getenv)\b|#(include|import) *[<"](Metal|QuartzCore|vulkan|android|jni|hilog)' || true); \
 	  if [ -n "$$bad" ]; then echo "【红】 回放核心出现图形 API / 平台专有内容（注释外）：$$bad"; exit 1; fi; \
 	  echo "分层扫描：回放核心注释外图形 API / 平台专有 0 处"
+	timeout 30 $(BUILD)/tests/t_nvn_replay --perf-gates
+	timeout 30 $(BUILD)/tests/t_nvn_replay --dirty-log-serial-skip   # 弱序号符号缺席，仍逐次读日志
+	timeout 30 $(BUILD)/tests/t_nvn_replay --alias-pool-index
+	python3 graphics/nvn/tests/alias_pool_index_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-draws
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-idle
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
@@ -104,6 +109,16 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirtylog-off docs/直连_Vulkan回放接线表.tsv   # 开关 nvk_buf_dirtylog 关那一档整套再跑一遍：逐页退回路径
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'
 TEST_TARGETS += native-test-nvn_replay
+# 单独链接序号替身，计数覆盖固定序号、未完成发布、追加、作废和镜像旧页。
+NATIVE_TEST_OWN += replay_dirty_log_serial_skip
+.PHONY: native-test-replay_dirty_log_serial_skip
+native-test-replay_dirty_log_serial_skip:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -DS2A_TEST_LOG_SERIAL_SKIP -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_replay_dirty_log_serial_skip graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_replay_dirty_log_serial_skip --dirty-log-serial-skip
+TEST_TARGETS += native-test-replay_dirty_log_serial_skip
+
 # 交段笔数缺省（rp_exec.c rp_split_draws）：编译期断言，非安卓 300 / 安卓 64；期望写反必须编不过
 .PHONY: native-test-split_default
 native-test-split_default:
@@ -222,3 +237,13 @@ native-test-gw_cover:
 	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I$(NVN_REPLAY_DIR) graphics/nvn/tests/t_gw_cover.c -o $(BUILD)/tests/t_gw_cover
 	timeout 60 $(BUILD)/tests/t_gw_cover
 TEST_TARGETS += native-test-gw_cover
+
+# 资源回放线程状态的观察函数只追加到单测生成的副本。
+.PHONY: native-test-res_tls
+native-test-res_tls:
+	@mkdir -p $(BUILD)/tests
+	python3 graphics/nvn/tests/res_tls_mutation_test.py --emit-probe $(BUILD)/tests/rp_res_tls_probe.c
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_res_tls graphics/nvn/tests/t_res_tls.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_tls_probe.c $(NVN_REPLAY_WEAK) -pthread -lm
+	timeout 30 $(BUILD)/tests/t_res_tls
+TEST_TARGETS += native-test-res_tls

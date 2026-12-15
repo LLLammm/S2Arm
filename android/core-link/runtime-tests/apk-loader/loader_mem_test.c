@@ -16,7 +16,6 @@ int s2a_patch_widen_rows(const char *m,int d,const s2a_patch_wrow_t **r) { (void
 int s2a_patch_widen_full(int d) { (void)d;return -1; }
 const char *s2a_patch_build(void) { return ""; }
 int s2a_patch_data_overlap(const char *m,uint64_t o,uint64_t n) { (void)m;(void)o;(void)n;return 0; }
-int s2a_alias_import_note(const char *m,const char *n) { (void)m;(void)n;return 0; }   // svc_mem.c 的替身（loader.c 重定位时调，#1441 第四条）：别名区收小与否本测不涉及
 void s2a_patch_count(int k) { (void)k; }
 void s2a_patch_note(const char *f,...) { (void)f; }
 void s2a_host_write_hook(uint64_t a,uint64_t n) { (void)a;(void)n; }
@@ -144,10 +143,10 @@ static void module(const char *dir,const char *name,int provider,const char *mod
     *(uint64_t *)(b+0x8380)=0x8410; *(uint64_t *)(b+0x8410)=0x20;
     save(dir,name,"patched.bin",b,sizeof b);
     char header[1024]; int n=snprintf(header,sizeof header,
-        "%s%s# PATCH_OFF\t%s\n# KEY_PAGE_OFF\tc000\n# KEY_PAGE_SIZE\t4000\n# TEXT_END\t4000\n# RO_OFF\t4000\n# DATA_OFF\t8000\n# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n",
+        "%s%s# PATCH_OFF\t%s\n# KEY_PAGE_OFF\tc000\n# KEY_PAGE_SIZE\t4000\n# TEXT_END\t%s\n# RO_OFF\t4000\n# DATA_OFF\t8000\n# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n",
         !strcmp(mode,"apple")?"":!strcmp(mode,"wrong")?"# TARGET\tohos\n":"# TARGET\tandroid\n",
         !strcmp(mode,"missing-abi")?"":!strcmp(mode,"bad-abi")?"# REWRITE_ABI\tandroid-below-sp-v1\n":!strcmp(mode,"duplicate-abi")?"# REWRITE_ABI\tandroid-sp-safe-v1\n# REWRITE_ABI\tandroid-sp-safe-v1\n":"# REWRITE_ABI\tandroid-sp-safe-v1\n",
-        !strcmp(mode,"nopatch")?"14000":"10000");   // nopatch：改写不需要补丁，补丁区为空，PATCH_OFF 等于文件长度
+        !strcmp(mode,"nopatch")?"14000":"10000",!strcmp(mode,"tail-gate")||!strcmp(mode,"ro-gate")?"3f00":"4000");   // nopatch：改写不需要补丁，补丁区为空，PATCH_OFF 等于文件长度；tail-gate / ro-gate：代码段尾与只读段之间留一截填充
     if (!strcmp(mode,"widen-overlap")) {
         char *key = strstr(header, "# KEY_K18_IDX\t0\n"); assert(key);
         size_t off = (size_t)(key - header); memmove(header + off + 1, header + off, (size_t)n - off + 1); n++;
@@ -156,7 +155,7 @@ static void module(const char *dir,const char *name,int provider,const char *mod
     if (!strcmp(mode,"zero-bias") || !strcmp(mode,"nonzero-bias"))
         n += snprintf(header+n,sizeof header-(size_t)n,"# LOAD_BIAS\t%s\n",!strcmp(mode,"zero-bias")?"0":"1000");
     save(dir,name,"fixups.tsv",header,(size_t)n);
-    const char *row=!strcmp(mode,"bad-gates")?"garbage\n":!strcmp(mode,"outside-gate")?"20010 svc 30 120\n":!strcmp(mode,"trailing-gate")?"10010 svc 30 120 junk\n":!strcmp(mode,"empty-gates")||!strcmp(mode,"nopatch")?"":"10010 svc 30 120\n";
+    const char *row=!strcmp(mode,"bad-gates")?"garbage\n":!strcmp(mode,"outside-gate")?"20010 svc 30 120\n":!strcmp(mode,"tail-gate")?"10010 cntpct 2 3f10\n":!strcmp(mode,"ro-gate")?"10010 cntpct 2 4000\n":!strcmp(mode,"trailing-gate")?"10010 svc 30 120 junk\n":!strcmp(mode,"empty-gates")||!strcmp(mode,"nopatch")?"":"10010 svc 30 120\n";
     save(dir,name,"gates.tsv",row,strlen(row));
 }
 int main(int argc,char **argv) {

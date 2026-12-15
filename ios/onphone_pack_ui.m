@@ -12,8 +12,9 @@
 //   · 认游戏 / 存档身份 / 解包 / 改写 / 着色器抽取 / 程序件 / 程序包 / 签名 / 装进游戏库：只用 CPU 和存储，后台照跑；
 //     只有 beginBackgroundTask 时约 30 秒，有继续处理任务时到系统收回为止。时间快到（过期回调）→ 停在下一个检查点（不丢进度），回前台自动接着跑；
 //     正在调的原生库（解包 / 改写某模块）不能中途停，若系统先把 App 挂起，回前台后从挂起处接着跑；若挂起期间 App 被杀，下次从最后完成的段重跑。
-//   · 着色器出库与预编：要 GPU，iPhone 后台不能用 GPU → 一进后台就停在检查点，回前台自动接着跑（段开始前在后台就不开始）。
-//   出包在跑且页面开着时关自动锁屏（锁屏 = 进后台），收起页面或跑完恢复。
+//   · 着色器出库与预编：翻译与编库是编译服务的 CPU 活，同上在后台照跑（12-11 实机实测：继续处理任务下后台编了 5 分 31 秒后被系统收回，后台编译服务约 0.7 核、
+//     前台约 3.6 核）；只有段末的首查预热要 GPU，那一步在后台停在检查点，回前台自动接着跑。
+//   出包在跑（含正在暂停）就关自动锁屏，出包页收起也一样（锁屏 = 进后台）；出完 / 失败 / 取消 / 停着就交还（app.m 保持亮屏的第 4 位，s2a_opp_keep_awake 判）。
 #import <UIKit/UIKit.h>
 #if !TARGET_OS_TV   // 电视没有文件选择器，也不在电视上出包
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -36,7 +37,8 @@ static __weak S2AOnPhonePackVC *g_page;
 static s2a_opp_snapshot g_last;
 static void act_resume(void);                        // 出包页「继续 / 重试」
 static void act_discard(S2AOnPhonePackVC *vc);      // 出包页「放弃 / 取消」确认之后；vc 可空（测试开关、出包页没开）
-static void pick_game(void);
+static void pick_game(int keys_saved);   // keys_saved：刚存好密钥，先说一句再选游戏
+static void present_picker(int keys);
 
 // ---- 后台：beginBackgroundTask + BGContinuedProcessingTask ----
 static UIBackgroundTaskIdentifier g_bgt;   // lifecycle_init 里置 UIBackgroundTaskInvalid（它不是编译期常量）
@@ -87,10 +89,8 @@ static void cpt_progress(const s2a_opp_snapshot *s) {
               subtitle:[NSString stringWithFormat:S2AL(@"onphonePack.bg.subtitle"), s2a_onphone_pack_stage_name(s->stage), (int)(s->total_frac * 100)]];
     }
 }
-static void keep_awake(void) {
-    BOOL on = g_page && g_page.viewIfLoaded.window && (g_last.state == S2A_OPP_RUNNING || g_last.state == S2A_OPP_PAUSING);
-    if (UIApplication.sharedApplication.idleTimerDisabled != on) UIApplication.sharedApplication.idleTimerDisabled = on;
-}
+void s2a_ios_pack_awake(int on);   // app.m：保持亮屏的「手机出包」那一位（与游戏库解包、游戏画面各记各的，不互相关掉）
+static void keep_awake(void) { s2a_ios_pack_awake(s2a_opp_keep_awake(g_last.state)); }   // 出包在跑就不自动锁屏，出包页收起也一样（锁屏 = 进后台 = 出包变慢、约 5 分钟后停）
 static void on_snapshot(const s2a_opp_snapshot *s, void *ctx) {   // 主线程（编排层回调）
     (void)ctx; g_last = *s;
     [g_page apply:s];
@@ -110,7 +110,9 @@ __attribute__((constructor)) static void lifecycle_init(void) {
             LOG("手机出包：后台时间到（%s）", g_cpt ? "继续处理任务还在" : "停在下一个检查点");
             [UIApplication.sharedApplication endBackgroundTask:g_bgt]; g_bgt = UIBackgroundTaskInvalid;
         }];
-        LOG("手机出包：进后台，申请到后台时间约 %.0f 秒，继续处理任务%s", UIApplication.sharedApplication.backgroundTimeRemaining, g_cpt ? "在跑" : "没有");
+        { NSTimeInterval rem = UIApplication.sharedApplication.backgroundTimeRemaining;   // 系统还没把 App 当后台时读到 DBL_MAX（12-11 xbg 日志打出 300 多位的数）
+          if (rem > 1e6) LOG("手机出包：进后台，后台时间系统还没给出（继续处理任务%s）", g_cpt ? "在跑" : "没有");
+          else LOG("手机出包：进后台，申请到后台时间约 %.0f 秒，继续处理任务%s", rem, g_cpt ? "在跑" : "没有"); }
     }];
     [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n;
         s2a_onphone_pack_set_background(0); s2a_onphone_pack_bg_expired(0);
@@ -192,8 +194,6 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     _shownState = -1; _shownPause = -1;
     [self apply:&g_last];
 }
-- (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; keep_awake(); }
-- (void)viewDidDisappear:(BOOL)a { [super viewDidDisappear:a]; keep_awake(); }
 - (NSString *)stateText:(const s2a_opp_snapshot *)s {
     switch (s->state) {
         case S2A_OPP_RUNNING: return S2AL(@"onphonePack.state.running");
@@ -305,13 +305,30 @@ static void show_page(void) {
     [top presentViewController:vc animated:YES completion:nil];
 }
 // 选择器选好之后的处理（按钮与测试开关 S2A_ONPHONE_ACTION 共用这两处，验收走的就是玩家那条路）
+// 是不是出得了包的密钥文件：至少要有 header_key（64 位十六进制），每个游戏都靠它解头；没有它任何一款都出不了包（同电脑端 pack/jobs/library.py validate_keys 的最低要求）
+static int keys_usable(NSURL *u) {
+    NSNumber *sz = nil; [u getResourceValue:&sz forKey:NSURLFileSizeKey error:nil]; if (sz.unsignedLongLongValue > 1 << 20) return 0;   // 选成了游戏文件：不读进内存
+    NSString *t = [NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]; if (!t) return 0;
+    return [t rangeOfString:@"(?m)^\\s*\\x{FEFF}?header_key\\s*=\\s*(0x)?[0-9A-Fa-f]{64}\\s*(#.*)?$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+static void ask_then(NSString *title, NSString *body, NSString *go, void (^then)(void)) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:body preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"onphonePack.btn.later") style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:go style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; then(); }]];
+    [top_vc() presentViewController:a animated:YES completion:nil];
+}
 static void keys_from_url(NSURL *u) {   // prod.keys：拷一份进 App（选择器 asCopy 给的是临时副本）
+    if (!keys_usable(u)) {   // 选错了文件：不存、不动已有的那份，说清楚再让玩家选（原先照存，出包才失败，而且把好的那份盖掉了）
+        LOG("【黄】手机出包：选的不是能用的密钥文件（没有 header_key），没有存，原来的%s", [NSFileManager.defaultManager fileExistsAtPath:keys_path()] ? "还在" : "也没有");
+        dispatch_async(dispatch_get_main_queue(), ^{ ask_then(S2AL(@"onphonePack.keys.bad.title"), S2AL(@"onphonePack.keys.bad.body"), S2AL(@"onphonePack.keys.pick"), ^{ present_picker(1); }); });
+        return;
+    }
     NSFileManager *fm = NSFileManager.defaultManager; NSString *k = keys_path();
     [fm createDirectoryAtPath:k.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm removeItemAtPath:k error:nil]; NSError *e = nil;
-    BOOL ok = [fm copyItemAtPath:u.path toPath:k error:&e];
+    NSString *t = [k stringByAppendingString:@".new"]; [fm removeItemAtPath:t error:nil]; NSError *e = nil;   // 先拷全再换上：拷到一半失败（盘满）时原来那份还在
+    BOOL ok = [fm copyItemAtPath:u.path toPath:t error:&e] && rename(t.fileSystemRepresentation, k.fileSystemRepresentation) == 0;
     LOG("手机出包：密钥 %s → %s %s", u.lastPathComponent.UTF8String, k.UTF8String, ok ? "已存" : e.description.UTF8String);
-    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(); });
+    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(1); });
 }
 static void pack_from_url(NSURL *u) {
     BOOL scoped = [u startAccessingSecurityScopedResource];
@@ -349,7 +366,11 @@ static void present_picker(int keys) {
     p.delegate = g_pick; p.allowsMultipleSelection = NO;
     s2a_present_picker(top_vc(), p, keys ? "onphone-keys" : "onphone-src");
 }
-static void pick_game(void) { present_picker(0); }
+// 选原件。刚存好密钥时先说一句（原先接着弹出一模一样的选文件界面，玩家以为密钥没导进去，#3153）
+static void pick_game(int keys_saved) {
+    if (!keys_saved) { present_picker(0); return; }
+    ask_then(S2AL(@"onphonePack.keys.saved"), S2AL(@"onphonePack.src.next"), S2AL(@"onphonePack.src.pick"), ^{ present_picker(0); });
+}
 // 游戏库设置「在这台 iPhone 上出包」（S2ArmShellBridge s2a_shell.h；主线程）
 void s2a_shell_onphone_pack(void) {
     s2a_opp_snapshot s;
@@ -361,7 +382,7 @@ void s2a_shell_onphone_pack(void) {
         [top_vc() presentViewController:a animated:YES completion:nil];
         return;
     }
-    pick_game();
+    pick_game(0);
 }
 // App 被杀后再进来：游戏库第一次出现时（app.m s2a_shell_library_appeared 调）有没跑完 / 失败的活就弹出出包页，停着等玩家点继续 / 放弃。主线程
 int s2a_shell_onphone_pack_ok(void);

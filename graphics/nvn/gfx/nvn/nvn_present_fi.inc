@@ -27,8 +27,8 @@ API_AVAILABLE(macos(26.0), ios(26.0))
     dispatch_semaphore_t slot_free[3];
     uint64_t last_seq, last_pair_seq, jobs;
     uint64_t made, shown_mid, declined, last_in_ns, made_win0;   // declined：按规则不补的帧（60 帧档 / 跑不满），原图直接上屏
-    dm_fi_heavy_t heavy; double eff_period, decl_period; uint8_t heavy_prev; uint64_t heavy_switches;   // 实测掉拍（dm_fi_heavy_*）：声明 60 帧档、重场景掉拍时按实测间隔补；eff_period 这一帧的有效周期 / decl_period 游戏声明周期 / heavy_prev 上一帧是否在重场景补帧，heavy_switches 进出次数（日志最多 8 行）
-    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema;   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
+    dm_fi_heavy_t heavy; double eff_period, decl_period; uint8_t heavy_prev; uint64_t heavy_switches;   // measured dropped beats (dm_fi_heavy_*): a declared 60 fps tier that really drops beats is filled at its measured cadence
+    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema; dm_fi_gate gate;   // gpu_ema: per-interpolation GPU mean (ms, under g_pq_mu); gate: backoff retry while paused (dm_fi_gate_step)
     uint64_t unpaired, skipped_gpu, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;
     dm_fi_pace_t pace;
 }
@@ -557,16 +557,18 @@ static int fi_frame(id<MTLTexture> src, const int crop[4], CAMetalLayer *layer, 
         f->heavy_prev = (uint8_t)heavy;
     }
     int allow = heavy ? dm_fi_heavy_allow(period, gap, 1) : dm_fi_should_interp(period, gap);   // 重场景：真掉拍才补；其它：原来的「跑满就补」
-    if (dm_fi_tier(eff)) {   // GPU 预算：游戏画面 + 一次插值装不进有效周期就不补（dm_fi_budget_ok）
+    if (dm_fi_tier(eff)) {   // GPU 预算：游戏画面 + 一次插值装不进有效周期就不补；停补期间按退避试恢复（dm_fi_gate_step）
         pthread_mutex_lock(&g_pq_mu); double fims = f->gpu_ema; pthread_mutex_unlock(&g_pq_mu);
         double gms = fi_game_gpu_ms();
-        int ok = dm_fi_budget_ok(!f->over_budget, eff, gms / 1e3, fims / 1e3);
-        if (ok == f->over_budget) {
-            f->over_budget = !ok; f->budget_flips++;
-            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%)%s",
-                                           ok ? "back within" : "paused, over", gms, fims, eff * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
+        int trial = 0, was = f->gate.over;
+        int ok = dm_fi_gate_step(&f->gate, now / 1e9, eff, gms / 1e3, fims / 1e3, &trial);
+        if (trial) { pthread_mutex_lock(&g_pq_mu); f->gpu_ema = 0; pthread_mutex_unlock(&g_pq_mu); }   // 试恢复：插值耗时均值从这几帧的新样本重算（不拿停补前冻住的旧值）
+        if (f->gate.over != was) {
+            f->over_budget = f->gate.over; f->budget_flips++;
+            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%; retry every %.0f s while paused)%s",
+                                           f->gate.over ? "paused, over" : "back within", gms, fims, eff * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->gate.backoff, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
         }
-        if (f->over_budget) { allow = 0; f->budget_skips++; }
+        if (!ok) { allow = 0; f->budget_skips++; }
     }
     uint64_t seq = f->n++; BOOL flip = present_ll() != 0;   // the presented window's origin (nvn_mtl.m g_present_ll)
     fi_crop cr = {0}; if (crop) { cr.has = 1; memcpy(cr.c, crop, sizeof cr.c); }

@@ -463,34 +463,21 @@ int s2a_onphone_build_base_pipeline(
     return rc;
 }
 
-static const char WARM_SRC_V[] =
+// 首查预热对：两个函数编进同一个库（设备 nvn_hybrid.inc hybrid_pkg_warm 在 s2a_warm.metallib 里按名取 s2a_warm_v、s2a_warm_f，
+//   再用这两个函数按描述查 s2a_warm.mtl4archive）。归档也用同一段源码编两段，函数与库里的逐字同源，归档查得中（同电脑出包 base_pipelines.py WARM_SRC）。
+//   12-11 前先只编顶点那段、编不过才退回整段 → 库里永远没有 s2a_warm_f，设备每局打「预热对没起作用（its functions are not in its library）」
+static const char WARM_SRC[] =
     "#include <metal_stdlib>\nusing namespace metal;\n"
-    "vertex float4 s2a_warm_v(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\n";
-static const char WARM_SRC_F[] =
-    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 s2a_warm_v(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
     "fragment float4 s2a_warm_f() { return float4(0); }\n";
 
 int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) {
-    // 库字节（D 路）
+    // 库字节（D 路）：两个函数同库
     char path[1024];
     snprintf(path, sizeof path, "%s/s2a_warm.metallib", out_dir);
     atomic_store(&g_rb_idx, 0); atomic_store(&g_rb_total, 1);
     char ebuf[1024]; int rc;
-    rc = s2a_metal_compile_impl(WARM_SRC_V, strlen(WARM_SRC_V), path, 0,
-                                ebuf, sizeof ebuf);
-    if (rc != 0) {
-        // 顶点库编不成再试整段（两函数放一个库：预热对同库）
-        snprintf(path, sizeof path, "%s/s2a_warm.metallib", out_dir);
-        rc = s2a_metal_compile_impl(
-            "#include <metal_stdlib>\nusing namespace metal;\n"
-            "vertex float4 s2a_warm_v(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
-            "fragment float4 s2a_warm_f() { return float4(0); }\n",
-            strlen(
-            "#include <metal_stdlib>\nusing namespace metal;\n"
-            "vertex float4 s2a_warm_v(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
-            "fragment float4 s2a_warm_f() { return float4(0); }\n"),
-            path, 0, ebuf, sizeof ebuf);
-    }
+    rc = s2a_metal_compile_impl(WARM_SRC, sizeof(WARM_SRC) - 1, path, 0, ebuf, sizeof ebuf);
     if (rc != 0) {
         if (err) snprintf(err, err_cap, "预热库：%s", ebuf);
         return rc;
@@ -500,8 +487,8 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) 
     char obuf[1024];
     int prc = build_pipeline_pair([S2ABpLane new],
         "s2a_warm_v", "s2a_warm_f",
-        WARM_SRC_V, sizeof(WARM_SRC_V) - 1,
-        WARM_SRC_F, sizeof(WARM_SRC_F) - 1,
+        WARM_SRC, sizeof(WARM_SRC) - 1,
+        WARM_SRC, sizeof(WARM_SRC) - 1,
         "s2a_warm_v", "s2a_warm_f",
         out_dir, name, sizeof name, obuf, sizeof obuf);
     if (prc == 0) {
@@ -708,13 +695,6 @@ int s2a_onphone_mem_probe(long long out[2]) {
     vm_statistics64_data_t vs; mach_msg_type_number_t m = HOST_VM_INFO64_COUNT; vm_size_t pg = 0;
     if (host_page_size(mach_host_self(), &pg) == KERN_SUCCESS && host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &m) == KERN_SUCCESS)
         out[1] = (long long)((((uint64_t)vs.free_count + vs.inactive_count + vs.speculative_count + vs.purgeable_count) * (uint64_t)pg) >> 20);
-    return 0;
-}
-// 本机原生 min / max 采样归约（同 graphics/metal/gal_samp_caps.h s2a_reduce_native：系统 26 起且 Apple10 GPU，S2A_SAMP_EMU=1 强制模拟时为 0）：
-//   DshApi 每次出库开头 dlsym 取，1 → 采样模拟变体不生成足迹归约分支（宿主运行时在这种机上不给表项写归约，那段永远走不到）
-int s2a_onphone_reduce_native(void) {
-    const char *e = getenv("S2A_SAMP_EMU"); if (e && !strcmp(e, "1")) return 0;
-    if (@available(macOS 26.0, iOS 26.0, *)) { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); return d && [d supportsFamily:MTLGPUFamilyApple10]; }
     return 0;
 }
 // 本机核数（路数上限）：activeProcessorCount（A19 Pro = 2 性能 + 4 能效 = 6；编译在服务进程里，能效核也分担）。Mac 替身认 S2A_E2E_CORES 模拟手机

@@ -201,8 +201,6 @@ int s2a_snap_arena_place(uint64_t out, uint64_t below, uint64_t a, uint64_t host
 int s2a_snap_arena_place2(uint64_t out, uint64_t fit, uint64_t *below, uint64_t a, uint64_t host_min, uint64_t span, uint64_t margin);   // layout.c：宿主段不够时按本款已知最高跨度决定让不让窗口（11-21）
 uint64_t s2a_span_seed(uint64_t pid);   // vawin.c：种子表里本款的最高跨度（0 = 没有）
 uint64_t s2a_sainit_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_end, uint64_t pool, uint64_t size);   // layout.c：分配器预留压小后的尺寸（等于 size = 不压）
-uint64_t s2a_alias_report_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_end, uint64_t hole, uint64_t need, int alias_gb, int full_flag);   // layout.c：报给游戏的别名区大小（#1441）
-int s2a_alias_import_note(const char *module, const char *name);   // svc_mem.c：#1441 第四条，游戏模块导入 GetRemoteMemoryUsage 则别名区不收小（loader.c 重定位时调）
 // 按宿主占到的窗口 [win_base, +win_size) 排布局：放得下标准布局就照标准排，放不下就小区在前、别名区伸出窗口。
 //   out->win_size = 布局实际用的宿主地址（其余还给宿主）；*mod_base = 模块段起点。0 成功，-1 地址空间类型不支持，-2 窗口连前段都放不下
 //   alias_gb：出包静态认出的开局别名区大区（GiB，含 SDK 元数据；0 = 没有）——非 0 即别名优先，乙里放得下它时别名区收到窗口末、不伸出；
@@ -210,6 +208,8 @@ int s2a_alias_import_note(const char *module, const char *name);   // svc_mem.c�
 //   乙另回 *shadow_base = 堆区起点：远端影子块从堆区顶往下分（far.c），与堆共用这段地址；别名区没伸出窗口（甲，或别名优先收在窗口内）为 0
 #define S2A_FAR_SLACK (256ull << 20)   // 乙的堆区比应用池多给这么多：影子按 2 MiB 块取整的余量
 int s2a_layout_cap_fits(int rc, uint64_t heap_base, uint64_t win_end, uint64_t heap_want);   // layout.c：按学到跨度收窗口前的试算判据（D-PR33）
+int s2a_layout_code_clash(uint64_t lo, uint64_t hi, uint64_t mod_lo, uint64_t mod_hi, const uint64_t (*sp)[2], int n);   // layout.c：换局留下的代码页压不压布局（D-3M7C）
+int s2a_layout_code_gap(uint64_t wb, uint64_t ws, const uint64_t (*sp)[2], int n, uint64_t *W, uint64_t *S);   // layout.c：避开留下的代码页取最大一块
 int s2a_layout_compute(uint32_t as_type, uint64_t sys_resource_size, uint64_t module_span, int alias_gb, uint64_t win_base, uint64_t win_size, s2a_layout *out, uint64_t *mod_base, uint64_t *shadow_base);
 
 // ---------- 远端（far.c，乙布局一律开）：别名区伸出宿主窗口那段的内容放影子区，游戏一碰即缺页代执行并记点 ----------

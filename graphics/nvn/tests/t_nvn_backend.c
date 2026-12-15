@@ -159,6 +159,7 @@ SIG(nvn_gpu_copy_buf_tex, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t,
 SIG(nvn_gpu_copy_tex_buf, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_buf, uint64_t, uint64_t, uint64_t));
 SIG(nvn_gpu_copy_tex, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *));
 SIG(nvn_gpu_blit, void (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *, int));
+SIG(nvn_gpu_blit_msaa_color, int (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *));
 SIG(nvn_gpu_cmd_keep_clear_view, int (*)(nvn_gpu_cmd, nvn_gpu_view));
 SIG(nvn_gpu_clear_kept_view, void (*)(nvn_gpu_cmd, nvn_gpu_view, const float *, const uint32_t *, int));
 SIG(nvn_gpu_clear_kept_batch, void (*)(nvn_gpu_cmd, const nvn_gpu_kept_clear *, unsigned));
@@ -188,6 +189,8 @@ SIG(nvn_gpu_drawable_acquire, nvn_gpu_rc (*)(nvn_gpu_surface, uint64_t, void *, 
 SIG(nvn_gpu_drawable_release, void (*)(nvn_gpu_surface, const nvn_gpu_drawable *));
 SIG(nvn_gpu_present, nvn_gpu_rc (*)(nvn_gpu_surface, const nvn_gpu_drawable *, const nvn_gpu_present_desc *, uint64_t, nvn_gpu_presented_fn, void *, nvn_gpu_err *));
 SIG(nvn_gpu_stats, void (*)(nvn_gpu_stat_fn, void *, int));
+SIG(nvn_gpu_tensor_domain, void (*)(nvn_gpu_cmd, nvn_gpu_view, const int32_t[4], nvn_gpu_view, int));
+SIG(nvn_gpu_easu, void (*)(nvn_gpu_cmd, nvn_gpu_view, const int32_t[4], nvn_gpu_view));
 // 平台节拍接口 nvn_vsync.h（定稿 #9，不属 nvn_gpu_*）
 SIG(nvn_vsync_start, int (*)(uint32_t, nvn_vsync_fn, void *, char *, size_t));
 SIG(nvn_vsync_stop, void (*)(void));

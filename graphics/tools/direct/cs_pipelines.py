@@ -185,8 +185,29 @@ def run_tool(argv):
     return subprocess.run(argv, capture_output=True, close_fds=False)
 
 
+# 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 Windows 出包机实测：Metal 32023.850 对 iOS 27 当场报
+#   「Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'」）。原先照旧逐支起 metal-tt、支支同样失败，一款中型游戏白跑 26–45 分钟、什么都不出。
+#   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理
+TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target')
+TOOL_STOP = threading.Event(); TOOL_WHY = []
+
+
+def tool_level(text):
+    return any(s in text for s in TOOL_LEVEL)
+
+
 def run_tt(argv, env, log):
-    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)"""
+    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)
+    工具级失败（TOOL_LEVEL）撞上过就不再起进程，回 (1, 那句原话)"""
+    if TOOL_STOP.is_set():
+        return 1, TOOL_WHY[0] if TOOL_WHY else 'metal-tt 不认这个目标'
+    rc, text = _run_tt(argv, env, log)
+    if rc and tool_level(text) and not TOOL_STOP.is_set():
+        TOOL_WHY.append((text.strip().splitlines() or [''])[-1][:200]); TOOL_STOP.set()
+    return rc, text
+
+
+def _run_tt(argv, env, log):
     if WIN:   # Windows：普通子进程，超时杀它（metal-tt.exe 自己起的 applegpu-nt / air-nt 随它退出）
         with open(log, 'wb') as f:
             try:
@@ -243,13 +264,23 @@ def _clonefile(src, dst):
     return bool(_LIBC[0]) and _LIBC[0](os.fsencode(src), os.fsencode(dst), 0) == 0
 
 
-def clone(src, dst):
+def put_same(tmp, dst):
+    """临时件改名到 dst；只给「目标名定死了内容」的地方用（名字是内容哈希 / 缓存键）。Windows 上目标正被别的线程或 metal-tt 读着就不许覆盖（WinError 5 / 32）：
+    目标已在 = 同一份内容先到了，删掉自己的临时件、用现成的（12-13：两条线程同切一个函数，整步基础管线作废、包里一份都没有）。目标不在照抛"""
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        if not dst.is_file(): raise
+        tmp.unlink(missing_ok=True)
+
+
+def clone(src, dst, put=os.replace):
     # 临时件名带进程号 + 线程号：base_pipelines / 本工具用线程池并发出管线，两路碰上同一缓存键时同写一个目标；只带进程号时同进程两条线程共用一个临时件，
     #   先改名的一条把它挪走，后一条 os.replace 报 FileNotFoundError，整阶段软失败、包里一份管线都没有（Ori 2 出包实例）。各写各的临时件，改名原子，后到的覆盖先到的、内容相同
     tmp = dst.with_name(dst.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     if not _clonefile(src, tmp):   # APFS 克隆（进程内 clonefile，不起 cp 子进程）；别的文件系统 / 没有这个调用退回普通拷贝
         shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+    put(tmp, dst)
 
 
 def main():
@@ -301,7 +332,7 @@ def main():
                 if lib_functions(b).get(fn, ('',))[0] != h: return None
             except (ValueError, struct.error):
                 return None
-            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); os.replace(tmp, ml); return ml
+            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); put_same(tmp, ml); return ml
 
         def one(job):
             k, ident, fn, mod = job
@@ -330,7 +361,7 @@ def main():
             if rc or not tmp.is_file() or not tmp.stat().st_size:
                 note('fail', (k, rc, text.strip().splitlines()[-1][:160] if text.strip() else '无输出')); return
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); note('built', 1)
 
         tk = Ticker('直连库·计算管线', len(jobs))
@@ -341,7 +372,9 @@ def main():
     files = [a.out / f'{ckey(k)}.metalarchive' for k in keys]
     size = sum(p.stat().st_size for p in files if p.is_file())
     ok = len(keys) - len(stat['fail'])
-    for k, rc, why in stat['fail'][:8]:
+    if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
+        print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
+    for k, rc, why in ([] if TOOL_STOP.is_set() else stat['fail'][:8]):
         print(f'【黄】计算管线 {k} 没编成（metal-tt 退出 {rc}）：{why}', file=sys.stderr)
     print(f'计算管线归档：计算着色器 {len(keys)} 支（表里有、库里缺 {nolib} 支不算），出 {ok} 支（缓存命中 {stat["hit"]}、现编 {stat["built"]}，其中按整段库出 {stat["whole"]}）、'
           f'失败 {len(stat["fail"])} 支；{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；共 {size} 字节，每支 {size // ok if ok else 0} 字节')

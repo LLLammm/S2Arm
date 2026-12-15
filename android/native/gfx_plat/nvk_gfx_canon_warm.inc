@@ -278,7 +278,8 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     if (s2a_direct_provider_compile_context(&p->pc) || !p->pc.profile_hash || !p->pc.translator_closure ||
         !nvn_gpu_vk_pipe_cache_status(&p->before, 0))
         goto skip;
-    lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v4", &p->before, &p->pc);
+    // v4 receipts could mark a blob complete while skipping the now-padded pairs.
+    lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &p->before, &p->pc);
     if (lp_warm_mark_hit(p->mark_dir, p->mark, &p->before)) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", "libpack_gfx_canon complete=1 source=driver_cache built=0");
         goto skip;
@@ -438,14 +439,11 @@ void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *p) {
         p->requested = 1;
         nvn_gpu_vk_pipe_cache_flush(now_ns() + 250000000ull);
     }
-    struct nvk_driver_cache_status cache = {0};
-    if (canon_stopping(p) || !nvn_gpu_vk_pipe_cache_status(&cache, 0) ||
-        !lp_warm_receipt_covers(&cache, p->before.epoch, p->generation))
-        return;
-    const int stored = s2a_program_cache_store(p->mark_dir, p->mark, cache.saved_digest,
-                                               sizeof cache.saved_digest, NULL, 0) == 0;
+    if (canon_stopping(p)) return;
+    const int stored = lp_warm_mark_store(p->mark_dir, p->mark, p->before.epoch, p->generation);
+    if (!stored) return;
     p->mark_dir[0] = 0;
-    nvn_plat_log(stored ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_WARN, "warm",
-                 stored ? "libpack_gfx_canon complete=1 source=committed_driver_cache"
+    nvn_plat_log(stored > 0 ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_WARN, "warm",
+                 stored > 0 ? "libpack_gfx_canon complete=1 source=committed_driver_cache"
                         : "libpack_gfx_canon complete=0 reason=marker_write_failed");
 }
