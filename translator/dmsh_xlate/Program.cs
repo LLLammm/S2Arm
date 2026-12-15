@@ -296,6 +296,8 @@ static class SwshXlate
             var asm = typeof(SwshXlate).Assembly; var ms = new MemoryStream();
             foreach (var n in new[] { "src0", "src1", "src2" }) asm.GetManifestResourceStream(n).CopyTo(ms);
             var rows = new List<string>(new StreamReader(asm.GetManifestResourceStream("src3")).ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            // Windows 上 MSBuild 写的清单是 CRLF、路径用反斜杠：行尾的 \r 与分隔符都归一化再算指纹，否则同一份源码在 Windows 与 macOS 上算出两个指纹（翻译链锁 4/4 不符）
+            for (int i = 0; i < rows.Count; i++) rows[i] = rows[i].TrimEnd('\r').Replace('\\', '/');
             rows.Sort(StringComparer.Ordinal);
             ms.Write(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", rows)));
             Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(ms.ToArray()))[..16].ToLowerInvariant());
