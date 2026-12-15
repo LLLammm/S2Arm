@@ -3764,6 +3764,7 @@ int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
 
 // 只读计数（单测按事件判、不量墙钟，t_nvn_nvrm）：此刻阻塞在 nvn_be_wait 里的线程数。不改行为
 static _Atomic int g_be_wait_blocked;
+static _Atomic uint64_t g_be_wait_ns;   // 探针（12-16）：阻塞在 nvn_be_wait（等 GPU 栅栏）里的累计纳秒，按 300 帧报「每帧等多少 ms」。不改行为
 int nvn_be_wait_blocked(void) { return atomic_load(&g_be_wait_blocked); }
 // XQ2: a second-queue fence may complete while an earlier main fence still stands (that main submission waits on a CPU-written event the game writes
 //   only after it saw this fence: the in-order g_done made both wait for the 1 s release). A sync the second-queue NVN queue fenced (NVN_FENCE_SOLO) is reached with its own
@@ -3780,10 +3781,10 @@ static int nvn_be_wait_ex(uint64_t fence, uint64_t timeout_ns, int strict) {
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&g_mu);
-    int r = 0, blk = !fence_reached_locked(fence, strict); if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); }
+    int r = 0, blk = !fence_reached_locked(fence, strict); uint64_t wt0 = 0; if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); }
     while (!fence_reached_locked(fence, strict) && !dm_gfx_session_stopping()) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
     int ok = fence_reached_locked(fence, strict);
-    if (blk) atomic_fetch_sub(&g_be_wait_blocked, 1);
+    if (blk) { atomic_fetch_add(&g_be_wait_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wt0); atomic_fetch_sub(&g_be_wait_blocked, 1); }
     pthread_mutex_unlock(&g_mu);
     if (blk) DM_BLOCK_END();
     return ok;
@@ -8593,6 +8594,7 @@ static const p_draw *g_fd_dw; static const p_draw_idx *g_fd_di;   // The draw th
 static int gmem_uses(NvShader *s);   // defined after draw(); bindless raw pool tables (NVN_RB_GMEM)
 static uint64_t g_fd_n;         // Cumulative number of attachments judged elidable
 static int g_fd_why;            // Reason for the most recent failure (Q line of PASSDUMP: 1 no program 2 shader 3 attachment 4 blend/mask/raster 5 depth-stencil test 6 vertex count 7 position attribute 8 format/stream 9 out of bounds 10 address 11 geometry)
+static uint64_t g_fd_miss[32];  // 探针（12-16）：载入没能省的原因直方图。1–12 同 g_fd_why；20 载入省略整体关 / 21 这槽是清的 / 22 开遍时同遍要读 / 23 分层遍 / 24 首笔记录还没到（g_fd_dw / g_fd_di）
 static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level);
 static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
     switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
@@ -9259,7 +9261,11 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         if (R.clear_c[i]) PD("C %llu c%d cleared to %g,%g,%g,%g", g_stat_pass + 1, i, R.cc[i].red, R.cc[i].green, R.cc[i].blue, R.cc[i].alpha);
         if (bcrt_is(pd.colorAttachments[i].texture)) { if (pd.colorAttachments[i].loadAction != MTLLoadActionLoad) rt_fresh_mark(R.rt.color[i]); pd.colorAttachments[i].storeAction = MTLStoreActionStore; if (i < 8) g_fb_dirty[i] = pd.colorAttachments[i].loadAction != MTLLoadActionLoad; continue; }   // a shadow (bcrt_attach): loaded and stored as is, outside the bookkeeping below
         int cov = (tbdr_on() || loadcover_on()) && !R.clear_c[i] && !(g_fb_want_load >> i & 1) && !g_rp_layered && (g_fd_dw || g_fd_di) && fz_load_covers(i, pd.colorAttachments[i].texture, pd.colorAttachments[i].level);   // 分层遍不省：只写其中几层时，其余层的旧内容还得留着   // 开遍的这一笔要片上读它（g_fb_want_load）：不能跳过载入
-        if (!R.clear_c[i] && (g_fd_dw || g_fd_di) && !cov) PD("Q %llu c%d load cannot be skipped why=%d", g_stat_pass + 1, i, g_fd_why);
+        if (!cov && pd.colorAttachments[i].loadAction == MTLLoadActionLoad) {   // 探针：载入没能省的条数与原因（按 300 帧报一次直方图，不改行为）
+            int why = !(tbdr_on() || loadcover_on()) ? 20 : R.clear_c[i] ? 21 : (g_fb_want_load >> i & 1) ? 22 : g_rp_layered ? 23 : !(g_fd_dw || g_fd_di) ? 24 : g_fd_why;
+            if (why >= 0 && why < (int)(sizeof g_fd_miss / sizeof *g_fd_miss)) g_fd_miss[why]++;
+            PD("Q %llu c%d load cannot be skipped why=%d", g_stat_pass + 1, i, why);
+        }
         if (cov) {
             static int probe = -1; if (probe < 0) { probe = getenv("DM_NVN_LOADPROBE") ? atoi(getenv("DM_NVN_LOADPROBE")) : 0; if (probe) MLOG("DM_NVN_LOADPROBE: attachments whose load can be skipped are cleared to a sentinel color and read back to check"); }
             if (probe) { pd.colorAttachments[i].loadAction = MTLLoadActionClear; lp_clear = 1; int pm = probe == 1 && pf_is_float(pd.colorAttachments[i].texture.pixelFormat) ? 3 : probe;   // Float formats use a NaN sentinel by default: a fixed sentinel value can be hit by real output (it has been hit in practice)
@@ -19926,12 +19932,20 @@ static void fb_report(uint64_t frame) {   // every 300 frames: hits per layer an
         dd0 = g_fb_depth; dr0 = g_fb_depth_reuse; du0 = g_dsnap_unused; sd0 = g_dsnap_st_dw; sc0 = g_dsnap_st_clear; so0 = g_dsnap_st_other; }
     {   static uint64_t pfd, pfd_b;
         uint64_t fd = __atomic_load_n(&g_fd_n, __ATOMIC_RELAXED), fdb = __atomic_load_n(&g_fd_bytes, __ATOMIC_RELAXED);
-        { static uint64_t a0, b0, c0, d0; uint64_t a = atomic_load(&g_pr_rp_ns), b = atomic_load(&g_pr_args_ns), c = atomic_load(&g_pr_pso_ns);
-          uint64_t d = atomic_load(&g_pr_draw_ns);
-          MLOG("submit cpu split up to frame %llu: pass open %.2f ms, encode args %.2f ms, pso %.2f ms, draw call %.2f ms per frame (1/16 sampled; the rest is state replay / other ops)", (unsigned long long)frame,
-               (a - a0) / 1e6 / 300.0, (b - b0) / 1e6 / 300.0, (c - c0) / 1e6 / 300.0, (d - d0) / 1e6 / 300.0); a0 = a; b0 = b; c0 = c; d0 = d; }
+        { static uint64_t a0, b0, c0, d0, w0; uint64_t a = atomic_load(&g_pr_rp_ns), b = atomic_load(&g_pr_args_ns), c = atomic_load(&g_pr_pso_ns);
+          uint64_t d = atomic_load(&g_pr_draw_ns), w = atomic_load(&g_be_wait_ns);
+          MLOG("submit cpu split up to frame %llu: pass open %.2f ms, encode args %.2f ms, pso %.2f ms, draw call %.2f ms, wait for GPU %.2f ms per frame (1/16 sampled; the rest is state replay / other ops)", (unsigned long long)frame,
+               (a - a0) / 1e6 / 300.0, (b - b0) / 1e6 / 300.0, (c - c0) / 1e6 / 300.0, (d - d0) / 1e6 / 300.0, (w - w0) / 1e6 / 300.0); a0 = a; b0 = b; c0 = c; d0 = d; w0 = w; }
         MLOG("attachment loads skipped by first-draw coverage up to frame %llu: %llu in all, %.1f MB this report",
                             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)fd, (fdb - pfd_b) / 1048576.0);
+        {   static uint64_t m0[32]; uint64_t d[32], tot = 0; char ln[256]; size_t at = 0; ln[0] = 0;   // 探针：没省下来的那些为什么没省（每 300 帧一行，按次数排前 3）
+            for (int k = 0; k < 32; k++) { d[k] = g_fd_miss[k] - m0[k]; m0[k] = g_fd_miss[k]; tot += d[k]; }
+            for (int n = 0; n < 3 && at + 32 < sizeof ln; n++) {
+                int b = -1; for (int k = 0; k < 32; k++) if (d[k] && (b < 0 || d[k] > d[b])) b = k; if (b < 0) break;
+                at += (size_t)snprintf(ln + at, sizeof ln - at, "%s%d:%llu", n ? " " : "", b, (unsigned long long)d[b]); d[b] = 0;
+            }
+            if (tot) MLOG("attachment loads not skipped up to frame %llu: %llu this report, top reasons %s (1 no program, 2 shader, 3 attachment, 4 blend/mask/raster, 5 depth test, 6 vertex count, 7 position, 8 format, 10 address, 11 geometry, 12 bindless, 20 covered-skip off, 21 cleared, 22 same-pass read, 23 layered, 24 no first draw yet)",
+                          (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)tot, ln); }
         pfd = fd; pfd_b = fdb; }
     {   static uint64_t ev0; MLOG("same-pass feedback sampling up to frame %llu: snapshot pool keeps %.1f MB (cap %u MB), %llu released at the cap since the last report",
                                   (unsigned long long)frame, g_fbsnap_bytes / 1048576.0, FB_SNAP_CAP >> 20, (unsigned long long)(g_fbsnap_cap_evict - ev0)); ev0 = g_fbsnap_cap_evict; }
