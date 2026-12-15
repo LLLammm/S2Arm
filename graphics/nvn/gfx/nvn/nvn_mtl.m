@@ -2408,12 +2408,13 @@ static _Atomic int g_gp_auto_done, g_gp_auto_armed;   // 自动抓帧：报过�
 void nvn_be_gpuprof_arm(uint64_t frame) {
     (void)frame;   // 调用点给的是长帧行里的旧帧号或上屏计数：抓帧号一律按当前帧算
     if (getenv("DM_NVN_GPUPROF")) return;
-    if (atomic_load(&g_gp_auto_done) >= 2) return;
+    if (atomic_load(&g_gp_auto_done) >= 4) return;
+    if ((long)atomic_load(&g_cur_frame) < 300) return;   // 前 300 帧是加载 / 首帧，剖析没有意义（12-15 日志里两帧都抓在 f12 / f119）
     if (atomic_load(&g_gp_auto_armed) && (long)atomic_load(&g_cur_frame) > g_gp_f1 + 4) atomic_store(&g_gp_auto_armed, 0);   // 上一帧没抓成：重来
     if (atomic_exchange(&g_gp_auto_armed, 1)) return;
     long f = (long)atomic_load(&g_cur_frame) + 1;
     g_gp_f0 = f; g_gp_f1 = f;
-    MLOG("[gpuprof] auto-capture armed at frame %ld (%d/2)", f, atomic_load(&g_gp_auto_done) + 1);
+    MLOG("[gpuprof] auto-capture armed at frame %ld (%d/4)", f, atomic_load(&g_gp_auto_done) + 1);
 }
 static int gp_open(void) {   // may the encoder being made be captured (see DM_NVN_GPUPROF): the first encoder of a new frame closes the capture; a re-armed one starts at the next frame
     uint64_t f = atomic_load(&g_cur_frame); int st = g_gp_state;
@@ -2507,7 +2508,7 @@ static void gp_report(int n, int dropped, gp_lab *lab, uint64_t frame) {   // th
     if (dropped) MLOG("【黄】 [gpuprof] frame %llu TRUNCATED: %d more encoders after the first %d were not recorded (limit %d per frame = the largest timestamp heap); the totals and span above cover only the frame's start", (unsigned long long)frame, dropped, n, GP_MAX / 2);
     free(lab); atomic_store(&g_gp_rearm_frame, atomic_load(&g_cur_frame)); atomic_store(&g_gp_state, 0);
     if (!getenv("DM_NVN_GPUPROF")) { atomic_store(&g_gp_auto_armed, 0); int k = atomic_fetch_add(&g_gp_auto_done, 1) + 1;
-        MLOG("[gpuprof] auto-capture %d/2 done (frame %llu, %d encoders, dropped %d)", k, (unsigned long long)frame, n, dropped); }
+        MLOG("[gpuprof] auto-capture %d/4 done (frame %llu, %d encoders, dropped %d)", k, (unsigned long long)frame, n, dropped); }
 }
 // Render pass descriptors: MTL4RenderPassDescriptor on Metal 4, MTLRenderPassDescriptor on Metal 3. The replay writes them through the Metal 4 type and uses only what both classes have
 // with the same names and meanings (attachments, target size and layers, raster sample count, visibility buffer)
